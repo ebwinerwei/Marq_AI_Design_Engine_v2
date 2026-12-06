@@ -114,14 +114,14 @@ def accent(p):
 
 def evaluate_option(p,f,rows,cols,n,seed):
     """Use the original cutter for each selectable pattern, including holes, locks and silver overrides."""
-    result=calculate(dict(p,faces=[f]),seed,[[n]*cols for _ in range(rows)])
-    quantities=defaultdict(lambda:[0,0])
+    result=calculate(dict(p,faces=[f],locks={}),seed,[[n]*cols for _ in range(rows)])
+    quantities=defaultdict(lambda:[0,0,True])
     visible=f.get('denominator','net')=='visible'
     for piece in result['pieces']:
-        if visible and piece['hidden']:
-            continue
         row,col,_=map(int,piece['panel'].rsplit('/',1)[1].split('.'))
         q=quantities[row-1,col-1]
+        if piece['panel'] in p.get('locks',{}) and p['locks'][piece['panel']]!=piece['finish']:q[2]=False
+        if visible and piece['hidden']:continue
         q[1]+=piece['area']
         if piece['finish']==accent(p):
             q[0]+=piece['area']
@@ -219,6 +219,8 @@ def validate_candidate(p,f,d,base,result,grid):
 def solve_intent(spec,d,base):
     from copy import deepcopy
     require(enabled(spec),'意図計画を有効にしてください')
+    from .module_integrity import check
+    check(spec,base)
     raw=validate(spec,d)
     p=normalize(spec)
     f=face_for(p,raw['id'])
@@ -249,10 +251,12 @@ def solve_intent(spec,d,base):
                 allowed=[0] if p.get('tenantTop') and r==0 else range(2) if quiet or c in (p.get('blankCols') or []) else range(9)
                 values=[]
                 for n in allowed:
+                    if not tables[n][r,c][2]:continue
                     a=Fraction(str(tables[n][r,c][0]))
                     cost=round(abs(a-targets[r][c]*denominator/10000))
                     penalty=cost*(8*MAX_CELLS+1)+abs(n-prior.get((r,c),0))
                     values.append((penalty,n,a))
+                require(values,'固定条件と標準番手が両立しません')
                 options.append(values)
         selected,search=choose(options,limit,den,NODE_BUDGET,cols if d['strictLayers'] else 0)
         require(search!='incomplete',fid+'：計算未完了です。範囲と層間条件を確認してください')
@@ -263,6 +267,7 @@ def solve_intent(spec,d,base):
         result['intentSelections']=selections
     else:
         result=deepcopy(base)
+    check(spec,result)
     a,den,changed=validate_candidate(p,f,d,base,result,grid)
     before,_=measures(p,f,base['pieces'])
     summary=next(x for x in result['faces'] if x['face']==fid)
@@ -327,7 +332,14 @@ def revision_dependencies(spec,result,parent,geometry_review=None):
     geometry=digest([RULE_HASH,geometry_input(spec),result['pieces'],result['labels'],result['trims']])
     quantity=digest([result['faces'],result['cost'],spec.get('fabrication'),spec.get('prices')])
     rendered=digest([geometry,spec.get('model'),spec.get('camera'),spec.get('light'),spec.get('photo')])
-    statement=digest([geometry,result.get('intentFacts'),result['meaning'],spec.get('intent'),spec.get('aiNarrative')])
-    return dict(revisionNumber=(parent or 0)+1,parentRevision=parent,applicationVersion='3.1.1 + intent-v1',engineVersion=result['engineVersion'],
+    if spec.get('accentHex'):rendered=digest([rendered,spec['accentHex'].upper()])
+    if spec.get('silverHex'):rendered=digest([rendered,spec['silverHex'].upper()])
+    if 'renderBrief' in spec:rendered=digest([rendered,spec['renderBrief']])
+    texts=[geometry,result.get('intentFacts'),result['meaning'],spec.get('intent'),spec.get('aiNarrative')]
+    if spec.get('designConcept'):texts.append(spec['designConcept'])
+    if spec.get('intentDesignV2'):texts.append(spec['intentDesignV2'])
+    if spec.get('intentDesignV3'):texts.append(spec['intentDesignV3'])
+    statement=digest(texts)
+    return dict(revisionNumber=(parent or 0)+1,parentRevision=parent,applicationVersion='3.1.1 + intent-design-v3' if result.get('intentFacts',{}).get('designVersion')==3 else '3.1.1 + intent-design-v2' if result.get('intentFacts',{}).get('designVersion')==2 else '3.1.1 + intent-v1',engineVersion=result['engineVersion'],
                 ruleHash=RULE_HASH,geometryHash=geometry,quantityHash=quantity,presentationHash=rendered,
                 statementHash=statement,geometryReviewRevision=geometry_review)

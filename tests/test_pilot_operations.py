@@ -40,3 +40,10 @@ class PilotOperations(unittest.TestCase):
         for key,value in [('expires','2000-01-01'),('endpoint','https://example.invalid/other'),('account','other')]:
             changed=dict(cfg,verifiedChannels={'text':dict(record,**{key:value})})
             with self.assertRaises(ValueError):server.authorized_channel(changed,'text',spec)
+
+    def test_configured_openai_image_without_registering_evidence(self):
+        cfg=dict(provider='openai',approved=True,token='fixture',imageModel='fixture-image')
+        channel=server.pilot_channels(cfg)['image']
+        self.assertEqual(channel['model'],'fixture-image')
+        for key,value in [('approved',False),('token',''),('imageModel','')]:
+            self.assertFalse(server.pilot_channels(dict(cfg,**{key:value})))

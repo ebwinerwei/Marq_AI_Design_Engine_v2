@@ -1,0 +1,4 @@
+# Optional only. OpenAI and all offline functions require no additional package.
+# API shape checked against the googleapis/python-genai documentation on 2026-12-02.
+# Pin deployments to the version validated in your environment; Gemini live calls not tested here.
+google-genai>=2.3,<3

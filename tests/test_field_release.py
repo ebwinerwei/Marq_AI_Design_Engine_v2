@@ -27,6 +27,33 @@ class FieldRelease(unittest.TestCase):
             a=[bounds(v['poly'])[3] for v in r['pieces'] if v['panel']=='A/1.1.1']
             self.assertEqual(max(a),expected)
 
+    def test_band_crossing_logo_backing_keeps_original_panel_finish(self):
+        p=project('V',floors=[7000,6500,6600],spans=[9000]*5)
+        p['pitch']=900
+        f=p['faces'][0]
+        f['features']=[dict(kind='band',poly=rect(13000,7900,18000,1300)),
+                       dict(kind='berth',number=1,poly=rect(3500,16100,4000,4000))]
+        panel='A/2.2.5'
+        for stock,accent in [('dry','Slate Navy'),('cs','White')]:
+            p['stock']=stock
+            for finish in [accent,'Silver']:
+                p['locks']={panel:finish,'A/1.2.5':accent}
+                f['features']=f['features'][:2]
+                base=solve(p)
+                f['features'].append(dict(kind='logo',corner='left',poly=rect(1000,800,4000,1500)))
+                r=solve(p)
+                pieces=[q for q in r['pieces'] if q['panel']==panel]
+                self.assertEqual({q['finish'] for q in pieces},{finish})
+                self.assertEqual({q['finish'] for q in r['pieces'] if q['panel']=='A/1.2.5'},{'Silver'})
+                self.assertEqual(sum(q['area'] for q in pieces),900*(6500-1300))
+                self.assertEqual(r['faces'][0]['panels'],base['faces'][0]['panels'])
+                def segments(result):
+                    return sorted(edge for seam in result['seams'] if seam['panel']==panel for edge in seam['segments'])
+                self.assertEqual(segments(r),segments(base))
+                cuts=[c for c in takeoff(p,r) if c['panel']==panel]
+                self.assertEqual(len(cuts),2)
+                self.assertTrue(all(c['finish']==finish for c in cuts))
+
     def test_cut_separated_by_opening(self):
         p=project(floors=[750],spans=[9000]);p['faces'][0]['features']=[dict(kind='opening',poly=rect(1000,0,1000,750))]
         cuts=takeoff(p,solve(p));self.assertEqual(sorted(v['length'] for v in cuts),[1000,2500,4500])

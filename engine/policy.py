@@ -39,5 +39,5 @@ def normalize(spec):
                     w=sum(adj['spans']);vert=p['mode']!='H';mw=15*p['pitch'] if vert else adj['spans'][-1 if index else 0]/2
                     bg=corner_width(adj['spans'],bool(index),vert,p['pitch']);floors=adj.get('floors',p['floors']);h=floors[-1]+adj.get('parapet',0)
                     bh=h+(floors[-2] if len(floors)>1 else h)/2 if vert else (12 if p['pitch']<=750 else 8)*p['pitch']*1.5
-                    adj.setdefault('features',[]).append(dict(kind='silver',poly=rect(w-bg if index else 0,0,bg,min(bh,sum(floors)+adj.get('parapet',0)))))
+                    adj.setdefault('features',[]).append(dict(kind='silver',source='P21.logo',poly=rect(w-bg if index else 0,0,bg,min(bh,sum(floors)+adj.get('parapet',0)))))
     return p

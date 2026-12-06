@@ -141,7 +141,9 @@ def prepared(f,t,p,H,mh,mw,heights):
         else:
             modes={'opening':'hole','entrance':'hole','band':'hole','smoke':'whole','future':'whole','equipment':'hide','return':'silver','notch':'silver','silver':'silver','road':'Medium Gray','column':'Column'}
             if kind not in modes:raise ValueError('未知の構件 '+kind)
-            effects.append((modes[kind],shape,'P23.'+kind if kind in ('band','opening','equipment','smoke','future') else 'finish.'+kind))
+            rule='P23.'+kind if kind in ('band','opening','equipment','smoke','future') else 'finish.'+kind
+            if kind=='silver' and feat.get('source')=='P21.logo':rule='P21.logo'
+            effects.append((modes[kind],shape,rule))
             if kind=='smoke' and feat.get('physicalHole'):effects.append(('hole',shape,'P23.smokeHole'))
     order={'whole':0,'silver':1,'Dark Gray':2,'Medium Gray':2,'Column':2,'Electric Blue':3,'hole':4,'hide':5}
     return sorted(effects,key=lambda entry:order[entry[0]]),labels,trims
@@ -210,6 +212,7 @@ def calculate(p,seed,selected_levels=None):
                         # Local strip boundaries follow window heads only within the actual band width.
                         cuts=sorted(set([x,X]+[v for lo,_,hi,_ in bands for v in (lo,hi) if x<v<X]))
                         before=len(allpieces)
+                        strips=[]
                         for l,rr in zip(cuts,cuts[1:]):
                             yy,YY=y,Y
                             if bands:
@@ -222,6 +225,11 @@ def calculate(p,seed,selected_levels=None):
                                             if y==boundary:yy=bt
                                             if Y==boundary:YY=bt
                             if YY<=yy:continue
+                            strips.append((l,yy,rr,YY))
+                        if not strips:continue
+                        panel_top=min(strip[1] for strip in strips)
+                        panel_bottom=max(strip[3] for strip in strips)
+                        for l,yy,rr,YY in strips:
                             cell=rect(l,yy,rr-l,YY-yy)
                             parts=[(cell,finish,False,[])] if simple else [(a,finish,False,['P19.clip']) for a,hit in classify(cell,outline) if hit]
                             if triangles:
@@ -240,12 +248,22 @@ def calculate(p,seed,selected_levels=None):
                             if whole:parts=[(a,'Silver',hidden,tr+['P23.whole']) for a,col,hidden,tr in parts]
                             for kind,shape,rule,bb in hits:
                                 if kind=='whole':continue
+                                # Brand backing is specified on a module grid that may end mid-panel.
+                                # Keep the scheduled/locked finish on that boundary stock. Retain clip
+                                # geometry and piece IDs for comparisons with previously saved revisions.
+                                boundary=rule=='P21.logo' and not (
+                                    bb[0]<=x and X<=bb[2] and bb[1]<=panel_top and panel_bottom<=bb[3])
                                 updated=[]
                                 for a,col,hidden,tr in parts:
                                     for b,hit in classify(a,shape):
                                         if hit and kind=='hole':continue
-                                        color=('Silver' if kind=='silver' else kind if kind in COLORS else col) if hit else col
-                                        updated.append((b,color,hidden or (hit and kind=='hide'),tr+([rule] if hit else [])))
+                                        color=col
+                                        trace=tr
+                                        if hit:
+                                            trace=tr+['P21.logoBoundary' if boundary else rule]
+                                            if kind=='silver' and not boundary:color='Silver'
+                                            elif kind in COLORS:color=kind
+                                        updated.append((b,color,hidden or (hit and kind=='hide'),trace))
                                 parts=updated
                             for poly,col,hidden,trace in parts:
                                 ar=area(poly)
@@ -275,7 +293,7 @@ def calculate(p,seed,selected_levels=None):
     return dict(type=t,pieces=allpieces,faces=summary,labels=labels,trims=trims,issues=issues,cost=cost if used<=costs.keys() else None,seed=seed)
 
 def solve(p):
-    if p.get('intentPlanVersion') is not None and ('intentDraft' in p or 'forkedIntentResult' in p):
+    if 'intentDesignV3' in p or 'intentDesignV2' in p or p.get('intentPlanVersion') is not None and ('intentDraft' in p or 'forkedIntentResult' in p):
         raise ValueError('意図案の再計算には案件内の保存版が必要です')
     from .policy import normalize
     p=normalize(p)
