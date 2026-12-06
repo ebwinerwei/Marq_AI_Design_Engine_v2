@@ -2,6 +2,7 @@
 import io,json,struct,zipfile,math,collections
 from xml.sax.saxutils import escape,quoteattr
 from .layout import COLORS
+from .appearance import appearance, accent_hex, silver_hex, ribbon
 from .geometry import edges,bounds
 CAT={'Silver':['OF321S','FA107S','F204SE','YT20H','CFシルバーS',None],'White':['OF201S','FW201S','F802SE','YT45H','CFホワイト',None],'Medium Gray':['OF301S','FA106S','F902SE','YT85H','CFグレー',None]}
 MAN=['日鉄鋼板','ヨドコウ','アイジー工業']
@@ -43,6 +44,11 @@ def xlsx(p,r,state):
         detail.append([a['panel'],a['id'],a['face'],a['level'],a['finish'],a['area']/1e6,','.join(a['trace']),str(a['poly'])])
         counts[a['finish']].add(a['panel']);areas[a['finish']]+=a['area']/1e6
     meta=[['項目','値'],['案件',p['name']],['基準図・改訂',p.get('drawingSource','未記入')],['resultId',r['resultId']],['状態',state],['規則',p['rules']],['カタログ','P38 / '+str(p.get('priceSource','単価未確認'))],['予算推計 円',r['cost'] if r['cost'] is not None else '未確定'],['発注数量','加工・見積条件を要確認']]
+    if accent_hex(p):meta.append(['アクセント板 指定色（sRGB）',accent_hex(p)])
+    meta.append(['ベース板 指定色（sRGB）',silver_hex(p)])
+    if r.get('intentFacts',{}).get('designVersion') in (2,3):
+        meta.extend([['設計区分','貼り方向・板割を保持したAI配色提案'],
+                     ['公式配列との差分',r['intentFacts']['officialSequence']],['ブランド照査','版の承認記録を別途確認']])
     sheets=[('案件',meta),('立面別',rows),('板明細',detail)]
     from .procurement import takeoff
     cuts=takeoff(p,r)
@@ -70,6 +76,22 @@ def xlsx(p,r,state):
         quantity.append([col,length,width,num,qty,sample['status']])
     sheets.append(('発注検討',quantity))
     sheets.append(('納まり・審査',[['項目','内容']]+[[t['face'],f"{t['length']:.2f} mm 見切り"] for t in r['trims']]+[['要確認',x] for x in r['issues']]+[['設計説明',r['meaning']]]))
+    if 'intentFacts' in r:
+        facts=r['intentFacts']
+        comparison=[['比較項目','保存版の値'],['対象立面',facts['faceId']],['比較元の版',facts['baseRevision']],
+                    ['比較元の結果',facts['baseResultId']],['結果',r['resultId']],['事実ID',facts['factId']],
+                    ['規則の内容 SHA-256',facts['ruleHash']],['出典',' / '.join(facts['source'])],
+                    ['比較元アクセント m²',facts['baseAccentMM2']/1e6],['選定案アクセント m²',facts['accentMM2']/1e6],
+                    ['分母',facts['denominator']],['分母 m²',facts['denominatorMM2']/1e6],
+                    ['設定上限 %',facts['limitPercent'] if facts['limitPercent'] is not None else '未設定'],
+                    ['面積上限の判定',facts['limitStatus']],['状態',state],['設計説明',r['meaning']]]
+        comparison.extend([['出力版',r.get('dependencies',{}).get('revisionNumber','試算')],['親版',r.get('dependencies',{}).get('parentRevision','試算')],
+                           ['幾何ハッシュ',r.get('dependencies',{}).get('geometryHash','試算')]])
+        comparison.extend(['仕上変更板',panel] for panel in facts['changedPanels'])
+        sheets.append(('意図案比較',comparison))
+    if r.get('moduleEdit'):
+        edit=r['moduleEdit']
+        sheets.append(('モジュール調整',[['項目','値'],['元版',edit['sourceRevision']],['元結果',edit['sourceResult']],['結果',r['resultId']],['P18標準図块',r.get('moduleIntegrity',{}).get('status','未確認')],['配置',r.get('patternCheck',{}).get('status','未確認')],['変更板数',edit['changedPanels']]]+[['変更モジュール',key] for key in edit['changedModules']]))
     return xmlfile(sheets)
 
 def world(f,H,xy):
@@ -97,11 +119,44 @@ def glb(p,r,load_asset=None):
             width=p.get('trimWidth',40)/2;ox=-dy*width/length;oy=dx*width/length
             poly=[[a[0]+ox,a[1]+oy],[b[0]+ox,b[1]+oy],[b[0]-ox,b[1]-oy],[a[0]-ox,a[1]-oy]]
             pts=[world(face[fid],heights[fid],v) for v in poly];grouped['Trim'].extend(pts[i] for i in [0,1,2,0,2,3])
+    visual=appearance(p,r)
+    def add_surface(name,points):
+        for i in range(1,len(points)-1):
+            grouped[name].extend((points[0],points[i],points[i+1]))
+    if visual['floor']:
+        for polys in visual['floor'].values():
+            for poly in polys:
+                add_surface('Concrete floor',poly)
+    if visual['roof']:
+        for key,name in [('deck','Roof'),('solar','Photovoltaic')]:
+            for poly in visual['roof'][key]:
+                # Outward normals on a horizontal surface point upward.
+                if sum(a[0]*b[2]-a[2]*b[0] for a,b in edges(poly))>0:poly=poly[::-1]
+                add_surface(name,poly)
+        for edge in visual['roof']['coping']:
+            fid=edge['face'];f=face[fid];ang=math.radians(f.get('azimuth',0))
+            pts=[world(f,heights[fid],v) for v in reversed(edge['poly'])]
+            for pt in pts:pt[0]-=math.sin(ang)*.001;pt[2]+=math.cos(ang)*.001
+            add_surface('Roof',pts)
+    for window in visual['windows']:
+        f=face[window['face']]
+        for key,name in [('glass','Window glass'),('frame','Window frame')]:
+            for poly in window[key]:
+                add_surface(name,[world(f,heights[f['id']],pt) for pt in reversed(poly)])
+    palette={**COLORS,'Sign Black':'#181d22','Sign White':'#ffffff','Trim':'#858a90',
+             'Roof':'#c9ced2','Photovoltaic':'#152d4d','Window glass':'#132337','Window frame':'#65768a',
+             'Concrete floor':'#a8aaa6'}
+    accent='White' if p['stock']=='cs' else 'Slate Navy'
+    palette[accent]=accent_hex(p) or palette[accent]
+    palette['Silver']=silver_hex(p)
     mats=[]
     for k,(name,positions) in enumerate(grouped.items()):
-        color={**COLORS,'Sign Black':'#181d22','Sign White':'#ffffff','Trim':'#858a90'}[name][1:]
-        rgb=[(int(color[i:i+2],16)/255)**2.2 for i in [0,2,4]]
-        mats.append({'name':name,'doubleSided':True,'pbrMetallicRoughness':{'baseColorFactor':rgb+[1],'metallicFactor':.15,'roughnessFactor':.7}})
+        color=palette[name][1:]
+        srgb=[int(color[i:i+2],16)/255 for i in [0,2,4]]
+        rgb=[v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4 for v in srgb]
+        metal,rough=(.56,.33) if name in ('Silver','Slate Navy','White') else (.15,.7)
+        if name=='Concrete floor':metal,rough=0,.95
+        mats.append({'name':name,'doubleSided':True,'pbrMetallicRoughness':{'baseColorFactor':rgb+[1],'metallicFactor':metal,'roughnessFactor':rough}})
         offset=len(data)
         for v in positions:data.extend(struct.pack('<3f',*v))
         views.append(dict(buffer=0,byteOffset=offset,byteLength=len(data)-offset,target=34962))
@@ -109,6 +164,9 @@ def glb(p,r,load_asset=None):
         primitives.append(dict(attributes={'POSITION':k},material=k))
     if not primitives:raise ValueError('出力可能な立面がありません')
     obj=dict(asset=dict(version='2.0',generator='Blue Light M.A.D.E.'),extras=dict(resultId=r['resultId'],units='m',labels=r['labels'],trims=r['trims']),scene=0,scenes=[dict(nodes=[0])],nodes=[dict(mesh=0)],meshes=[dict(primitives=primitives)],materials=mats,buffers=[dict(byteLength=len(data))],bufferViews=views,accessors=attrs)
+    if r.get('moduleEdit'):obj['extras']['moduleEdit']=r['moduleEdit']
+    if r.get('intentFacts',{}).get('designVersion') in (2,3):
+        obj['extras']['designProposal']=dict(type='AI colour proposal',officialSequence=r['intentFacts']['officialSequence'],brandReview='See revision approval record')
     images=[];textures=[]
     for item in r['labels']:
         if not item.get('asset') or load_asset is None:continue
@@ -144,15 +202,31 @@ def dxf(p,r,state):
     for f,s in zip(p['faces'],[next(s for s in r['faces'] if s['face']==f['id']) for f in p['faces']]):
         fid=f['id'];offsets[fid]=cursor;h[fid]=s['height']
         text('TITLE',cursor,-900,f"{fid} / {r['resultId']} / {state} / mm",350)
+        if accent_hex(p):text('TITLE',cursor,-1900,'ACCENT sRGB '+accent_hex(p),250)
+        text('TITLE',cursor,-2250,'BASE sRGB '+silver_hex(p),250)
+        if r.get('moduleEdit'):text('TITLE',cursor,-3000,'STANDARD MODULE EDIT / SOURCE r'+str(r['moduleEdit']['sourceRevision']),250)
+        if r.get('intentFacts',{}).get('designVersion') in (2,3):
+            text('TITLE',cursor,-2600,'AI COLOUR PROPOSAL / OFFICIAL SEQUENCE: '+r['intentFacts']['officialSequence'].upper(),250)
         cur=cursor
         for j,span in enumerate(f['spans']):
             line('GRID',(cur,-400),(cur,s['height']+300));text('DIM',cur,-420,span);cur+=span
         z=0
         for fh in f.get('floors',p['floors']):
             line('LEVEL',(cursor-300,z),(cur,z));text('LEVEL',cursor-1200,z,z);z+=fh
+        if p.get('intentPlanVersion')==1:
+            if state!='APPROVED':text('TITLE',cursor,-1450,'DRAFT / DESIGN COORDINATION ONLY',300)
+            contour=f.get('outline') or [[0,0],[s['width'],0],[s['width'],s['height']],[0,s['height']]]
+            for a,b in edges([[cursor+u,h[fid]-v] for u,v in contour]):line('WALL',a,b)
         for feat in f.get('features',[]):
             points=[[cursor+u,h[fid]-v] for u,v in feat['poly']]
-            for a,b in edges(points):line('F_'+feat['kind'],a,b)
+            layer='F_'+feat['kind']
+            if p.get('intentPlanVersion')==1:
+                if feat['kind'] in ('opening','band','entrance','berth','slope') or (feat['kind']=='smoke' and feat.get('physicalHole')):layer='OPENING'
+                elif feat['kind'] in ('logo','ramp'):layer=feat['kind'].upper()
+            for a,b in edges(points):line(layer,a,b)
+            if feat['kind']=='band':
+                for pane in ribbon(f,feat['poly'])['glass']:
+                    for a,b in edges([[cursor+u,h[fid]-v] for u,v in pane]):line('WINDOW_GLASS',a,b)
         cursor+=s['width']+4000
     palette={'Silver':9,'Slate Navy':5,'White':7,'Electric Blue':5,'Dark Gray':8,'Medium Gray':9,'Column':8}
     for a in r['pieces']:

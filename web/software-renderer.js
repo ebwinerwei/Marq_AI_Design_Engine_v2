@@ -1,16 +1,117 @@
 import * as THREE from 'three';
-// Canvas painter fallback for environments without WebGL. No shadows/PBR; geometry and texture UVs retained.
+
+function shadedColor(material,normal,center,camera,light,ambient){
+ const eye=camera.position.clone().sub(center).normalize();
+ if(normal.dot(eye)<0)normal.negate();
+ const direction=light?light.position.clone().normalize():new THREE.Vector3(1,1,1).normalize();
+ const intensity=light?.intensity||0;
+ const ambientFactor=material.userData.facadeFinish ? .26 : .18;
+ const shade=material.userData.facadeLogo?1:Math.min(1,Math.max(.12,(ambient?.intensity||0)*ambientFactor+intensity*.19*Math.max(0,normal.dot(direction))));
+ let highlight=0;
+ if(material.userData.facadeFinish&&material.metalness>=.5){
+  const half=eye.clone().add(direction).normalize();
+  highlight=Math.min(.32,intensity*(.09*Math.pow(Math.max(0,normal.dot(half)),14)+.055*Math.pow(1-Math.max(0,normal.dot(eye)),3)));
+ }
+ const color=material.color?.getHex()??0xcdd3cf;
+ const channels=[color>>16,(color>>8)&255,color&255];
+ return {shade,color:'rgb('+channels.map((value,index)=>Math.round(value*shade*(1-highlight)+[239,246,255][index]*highlight)).join(',')+')'};
+}
+
+function pathFor(context,polygon){
+ context.moveTo(...polygon[0]);
+ for(const point of polygon.slice(1))context.lineTo(...point);
+ context.closePath();
+}
+
+function paintTexture(context,triangle){
+ const {points,uvs,material}=triangle,image=material.map?.image;
+ if(!image||!uvs||!image.width||!image.height)return false;
+ const texturePoints=uvs.map(point=>[point[0]*image.width,point[1]*image.height]);
+ const [[leftX,leftY],[middleX,middleY],[rightX,rightY]]=texturePoints;
+ const determinant=leftX*(middleY-rightY)+middleX*(rightY-leftY)+rightX*(leftY-middleY);
+ if(Math.abs(determinant)<.0001)return false;
+ const transform=axis=>[
+  (points[0][axis]*(middleY-rightY)+points[1][axis]*(rightY-leftY)+points[2][axis]*(leftY-middleY))/determinant,
+  (points[0][axis]*(rightX-middleX)+points[1][axis]*(leftX-rightX)+points[2][axis]*(middleX-leftX))/determinant,
+  (points[0][axis]*(middleX*rightY-rightX*middleY)+points[1][axis]*(rightX*leftY-leftX*rightY)+points[2][axis]*(leftX*middleY-middleX*leftY))/determinant
+ ];
+ const horizontal=transform(0),vertical=transform(1);
+ context.save();context.clip();context.transform(horizontal[0],vertical[0],horizontal[1],vertical[1],horizontal[2],vertical[2]);
+ context.drawImage(image,0,0);context.restore();return true;
+}
+
 export class SoftwareRenderer{
-constructor(){this.domElement=document.createElement('canvas');this.ctx=this.domElement.getContext('2d');this.shadowMap={};this.capabilities={getMaxAnisotropy:()=>1};this.isSoftware=true;this.last=0;this.bg='#e9ede7'}setPixelRatio(){}setClearAlpha(v){this.alpha=v}getClearAlpha(){return this.alpha??1}getClearColor(out){return out.set(this.bg)}setClearColor(c){this.bg='#'+c.toString(16).padStart(6,'0')}setSize(w,h){if(this.domElement.width!==w)this.domElement.width=w;if(this.domElement.height!==h)this.domElement.height=h}
-render(scene,camera){const now=performance.now();if(now-this.last<65)return;this.last=now;scene.updateMatrixWorld();camera.updateMatrixWorld();const w=this.domElement.width,h=this.domElement.height,ctx=this.ctx;ctx.fillStyle=this.bg;if(this.alpha===0)ctx.clearRect(0,0,w,h);else ctx.fillRect(0,0,w,h);const light=scene.children.find(o=>o.isDirectionalLight),ambient=scene.children.find(o=>o.isHemisphereLight),lightDir=light?light.position.clone().normalize():new THREE.Vector3(1,1,1).normalize();const projected=new Map();
-const screen=pt=>{if(!projected.has(pt)){const v=pt.clone().project(camera);projected.set(pt,[(v.x+1)*w/2,(1-v.y)*h/2])}return projected.get(pt)};
-const faces=[],v=[new THREE.Vector3(),new THREE.Vector3(),new THREE.Vector3()];let total=0;
-scene.traverseVisible(o=>{if(!o.isMesh||!o.visible||o.geometry.type==='PlaneGeometry'&&o.geometry.parameters.width>500)return;const g=o.geometry,p=g.attributes.position;if(!p)return;const ids=g.index,uv=g.attributes.uv,count=ids?ids.count:p.count;if(total+count/3>30000)return;total+=count/3;for(let i=0;i<count;i+=3){let mats=Array.isArray(o.material)?o.material:null,m=o.material;if(mats){const group=g.groups.find(q=>i>=q.start&&i<q.start+q.count);m=mats[group?group.materialIndex:0]}if(!m||!m.visible)continue;const indices=[0,1,2].map(k=>ids?ids.getX(i+k):i+k);for(let k=0;k<3;k++)v[k].fromBufferAttribute(p,indices[k]).applyMatrix4(o.matrixWorld).project(camera);if(v.some(q=>q.z<-1||q.z>1))continue;const world=indices.map(j=>new THREE.Vector3().fromBufferAttribute(p,j).applyMatrix4(o.matrixWorld)),normal=new THREE.Vector3().subVectors(world[1],world[0]).cross(new THREE.Vector3().subVectors(world[2],world[0])).normalize(),shade=Math.min(1,Math.max(.12,(ambient?.intensity||0)*.18+(light?.intensity||0)*.19*Math.max(0,normal.dot(lightDir))));const xy=v.map(q=>[(q.x+1)*w/2,(1-q.y)*h/2]);const area=(xy[1][0]-xy[0][0])*(xy[2][1]-xy[0][1])-(xy[1][1]-xy[0][1])*(xy[2][0]-xy[0][0]);if(m.side===THREE.FrontSide&&area>0)continue;const uvs=uv?indices.map(j=>[uv.getX(j),1-uv.getY(j)]):null;faces.push({xy,shade,z:(v[0].z+v[1].z+v[2].z)/3,m,uvs,edges:g.userData.panelEdges?.[i/3]})}});faces.sort((a,b)=>b.z-a.z);
-for(const {xy,m,uvs,shade,edges} of faces){ctx.save();ctx.beginPath();ctx.moveTo(...xy[0]);ctx.lineTo(...xy[1]);ctx.lineTo(...xy[2]);ctx.closePath();const img=m.map?.image;if(img&&uvs&&img.width&&img.height){const a=uvs.map(t=>[t[0]*img.width,t[1]*img.height]),[x0,y0]=a[0],[x1,y1]=a[1],[x2,y2]=a[2],det=x0*(y1-y2)+x1*(y2-y0)+x2*(y0-y1);if(Math.abs(det)>.0001){const calc=(k)=>[(xy[0][k]*(y1-y2)+xy[1][k]*(y2-y0)+xy[2][k]*(y0-y1))/det,(xy[0][k]*(x2-x1)+xy[1][k]*(x0-x2)+xy[2][k]*(x1-x0))/det,(xy[0][k]*(x1*y2-x2*y1)+xy[1][k]*(x2*y0-x0*y2)+xy[2][k]*(x0*y1-x1*y0))/det],xx=calc(0),yy=calc(1);ctx.clip();ctx.transform(xx[0],yy[0],xx[1],yy[1],xx[2],yy[2]);try{ctx.drawImage(img,0,0)}catch{} }}else{ctx.fillStyle=m.color?'#'+m.color.getHexString():'#cdd3cf';ctx.fill()}ctx.restore();if(shade<1){ctx.save();ctx.beginPath();ctx.moveTo(...xy[0]);ctx.lineTo(...xy[1]);ctx.lineTo(...xy[2]);ctx.closePath();ctx.globalCompositeOperation='multiply';ctx.fillStyle='rgba(0,0,0,'+(1-shade)+')';ctx.fill();ctx.restore()}
- if(edges?.length){
-  ctx.save();ctx.beginPath();ctx.moveTo(...xy[0]);ctx.lineTo(...xy[1]);ctx.lineTo(...xy[2]);ctx.closePath();ctx.clip();
-  ctx.beginPath();for(const [a,b] of edges){ctx.moveTo(...screen(a));ctx.lineTo(...screen(b))}
-  ctx.strokeStyle='#68747c';ctx.lineWidth=1.25;ctx.stroke();ctx.restore()
+ constructor(){
+  this.domElement=document.createElement('canvas');this.ctx=this.domElement.getContext('2d');
+  this.shadowMap={};this.capabilities={getMaxAnisotropy:()=>1};this.isSoftware=true;this.last=0;this.bg='#e9ede7';
+ }
+ setPixelRatio(){}
+ setClearAlpha(value){this.alpha=value}
+ getClearAlpha(){return this.alpha??1}
+ getClearColor(output){return output.set(this.bg)}
+ setClearColor(color){this.bg='#'+new THREE.Color(color).getHexString()}
+ setSize(width,height){if(this.domElement.width!==width)this.domElement.width=width;if(this.domElement.height!==height)this.domElement.height=height}
+ render(scene,camera){
+  this.last=performance.now();
+  scene.updateMatrixWorld();camera.updateMatrixWorld();
+  const width=this.domElement.width,height=this.domElement.height,context=this.ctx;
+  if(this.alpha===0)context.clearRect(0,0,width,height);
+  else{context.fillStyle=this.bg;context.fillRect(0,0,width,height)}
+  const light=scene.children.find(object=>object.isDirectionalLight),ambient=scene.children.find(object=>object.isHemisphereLight);
+  const screen=point=>[(point.x+1)*width/2,(1-point.y)*height/2];
+  const faces=[];let total=0;
+  scene.traverseVisible(object=>{
+   if(!object.isMesh||object.geometry.type==='PlaneGeometry'&&object.geometry.parameters.width>500)return;
+   const geometry=object.geometry,positions=geometry.attributes.position;
+   if(!positions)return;
+   const surface=geometry.userData.facadeSurface;
+   if(surface){
+    const project=point=>point.clone().applyMatrix4(object.matrixWorld).project(camera);
+    const polygons=surface.polygons.map(polygon=>polygon.map(project)).filter(polygon=>polygon.every(point=>point.z>=-1&&point.z<=1));
+    if(!polygons.length)return;
+    const center=surface.center.clone().applyMatrix4(object.matrixWorld);
+    const normal=surface.normal.clone().transformDirection(object.matrixWorld);
+    faces.push({polygons:polygons.map(polygon=>polygon.map(screen)),segments:surface.seams.map(segment=>segment.map(point=>screen(project(point)))),
+     depth:center.clone().project(camera).z,material:object.material,...shadedColor(object.material,normal,center,camera,light,ambient)});
+    return;
+   }
+   const indices=geometry.index,uv=geometry.attributes.uv,count=indices?indices.count:positions.count;
+   if(total+count/3>30000)return;total+=count/3;
+   for(let offset=0;offset<count;offset+=3){
+    let material=object.material;
+    if(Array.isArray(material)){
+     const group=geometry.groups.find(group=>offset>=group.start&&offset<group.start+group.count);
+     material=material[group?group.materialIndex:0];
+    }
+    if(!material?.visible)continue;
+    const vertices=[0,1,2].map(index=>indices?indices.getX(offset+index):offset+index);
+    const world=vertices.map(index=>new THREE.Vector3().fromBufferAttribute(positions,index).applyMatrix4(object.matrixWorld));
+    const projected=world.map(point=>point.clone().project(camera));
+    if(projected.some(point=>point.z<-1||point.z>1))continue;
+    const points=projected.map(screen);
+    const area=(points[1][0]-points[0][0])*(points[2][1]-points[0][1])-(points[1][1]-points[0][1])*(points[2][0]-points[0][0]);
+    if(Math.abs(area)<.000001||material.side===THREE.FrontSide&&area>0)continue;
+    const normal=world[1].clone().sub(world[0]).cross(world[2].clone().sub(world[0])).normalize();
+    const center=world[0].clone().add(world[1]).add(world[2]).multiplyScalar(1/3);
+    const depth=material.userData.surfaceCenter?material.userData.surfaceCenter.clone().project(camera).z-.000001:projected.reduce((sum,point)=>sum+point.z,0)/3;
+    faces.push({points,depth,material,uvs:uv?vertices.map(index=>[uv.getX(index),1-uv.getY(index)]):null,...shadedColor(material,normal,center,camera,light,ambient)});
+   }
+  });
+  faces.sort((first,second)=>second.depth-first.depth);
+  for(const face of faces){
+   context.save();context.beginPath();
+   if(face.polygons){
+    for(const polygon of face.polygons)pathFor(context,polygon);
+    context.fillStyle=face.color;context.fill('evenodd');context.clip('evenodd');context.beginPath();
+    for(const [start,end] of face.segments){context.moveTo(...start);context.lineTo(...end)}
+    context.strokeStyle='#68747c';context.lineWidth=1.25;context.stroke();
+   }else{
+    pathFor(context,face.points);
+    if(paintTexture(context,face)){
+     if(face.shade<1&&!face.material.userData.facadeLogo){context.globalCompositeOperation='multiply';context.fillStyle='rgba(0,0,0,'+(1-face.shade)+')';context.fill()}
+    }else{context.fillStyle=face.color;context.fill()}
+   }
+   context.restore();
+  }
  }
 }
-}}

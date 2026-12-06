@@ -5,7 +5,28 @@ def commercial(cfg,kind,body):
     if kind=='text':
         url='https://api.openai.com/v1/responses'
         schema={'type':'object','properties':{'narrative':{'type':'string'},'mode':{'type':'string','enum':['H','V','wave']},'wave':{'type':'string','enum':['234565432','234323432','654323456','234555432','234567']}},'required':['narrative','mode','wave'],'additionalProperties':False}
-        data=json.dumps({'model':model,'store':False,'instructions':'建築設計の日本語説明を提案する。確定済みの数量や所在地の法令適合を推測しない。','input':json.dumps(body,ensure_ascii=False),'text':{'format':{'type':'json_schema','name':'marq_design','strict':True,'schema':schema}}}).encode()
+        instructions='建築設計の日本語説明を提案する。確定済みの数量や所在地の法令適合を推測しない。'
+        if body.get('task')=='intent-regions-v1':
+            def regions(keys):
+                return {'type':'array','items':{'type':'object','properties':{k:{'type':'number'} for k in keys},
+                        'required':keys,'additionalProperties':False}}
+            schema={'type':'object','properties':{'quietIntervals':regions(['start','end']),
+                    'peaks':regions(['center','width','strength'])},'required':['quietIntervals','peaks'],'additionalProperties':False}
+            instructions='設計意図の立地文脈と顧客要望を読み、観察方向と目標に沿って余白とピークを提案してください。各4件まで、位置・幅・強度は0〜1。正の幅としてください。'
+        elif body.get('task')=='intent-design-v2':
+            from .intent_candidates import DESIGN_INSTRUCTIONS, design_schema
+            instructions=DESIGN_INSTRUCTIONS
+            schema=design_schema()
+        elif body.get('task')=='intent-candidates-v2':
+            from .intent_candidates import INSTRUCTIONS, schema as candidate_schema
+            instructions=INSTRUCTIONS
+            schema=candidate_schema()
+        elif body.get('task')=='facade-concept-v1':
+            from .concept import INSTRUCTIONS, SECTIONS
+            instructions=INSTRUCTIONS
+            schema=dict(type='object',properties={key:{'type':'string'} for key in SECTIONS},
+                        required=list(SECTIONS),additionalProperties=False)
+        data=json.dumps({'model':model,'store':False,'instructions':instructions,'input':json.dumps(body,ensure_ascii=False),'text':{'format':{'type':'json_schema','name':'marq_design','strict':True,'schema':schema}}}).encode()
         content='application/json'
     else:
         url='https://api.openai.com/v1/images/edits'
