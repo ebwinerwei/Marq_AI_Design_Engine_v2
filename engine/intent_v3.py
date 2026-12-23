@@ -5,11 +5,12 @@ from fractions import Fraction
 import math
 
 from .geometry import bounds, area, classify, rect
-from .intent import (RULE_HASH, MAX_CELLS, NODE_BUDGET, require, unit, anchor_features,
+from .intent import (RULE_HASH, NODE_BUDGET, require, unit, anchor_features,
                      face_for, geometry_input, accent, measures, choose, build_target)
 from .layout import pattern, columns, levels, calculate, calculate_groups, finish_solution, digest, solve as baseline
 from .policy import normalize
 
+V3_MAX_CELLS = 192
 
 
 def grid(spec, fid, base):
@@ -27,7 +28,11 @@ def grid(spec, fid, base):
     rows=list(reversed(group[0].get('floors',p['floors'])))
     rows[0]+=group[0].get('parapet',0)
     if t!='C':rows=[p['pitch']*len(pattern(p)[t][0])]*math.ceil(H/(p['pitch']*len(pattern(p)[t][0])))
-    require(len(rows)*len(cols)<=MAX_CELLS,'意図試算は展開グループ96モジュールまでです。対象範囲を確認してください')
+    cells = len(rows) * len(cols)
+    require(cells <= V3_MAX_CELLS,
+            f'対象面「{fid}」の展開グループ「{face.get("group",fid)}」は'
+            f'{len(cols)}列 × {len(rows)}行 = {cells}モジュールです。'
+            f'AI三案提案の上限は{V3_MAX_CELLS}モジュールです。対象の立面・連続面の設定を確認してください。')
     prior=levels(p,group,len(rows),cols,p.get('wave','234565432'),base['seed'])
     observed={}
     for q in base['pieces']:
@@ -182,7 +187,7 @@ def solve(spec,d,base):
     require(objective(chosen)<baseline_cost,'現在案より目標形態が改善する案を予算内で発見できませんでした')
     matrix=[chosen[i:i+nc] for i in range(0,len(chosen),nc)]
     # Preserve previous explicit selections; untouched standard groups use their saved seed.
-    # The 96-cell search bound applies to the target group, not other frozen elevations.
+    # The proposal capacity applies to the target group, not other frozen elevations.
     selections=deepcopy(base.get('intentSelections',{}));selections[group[0]['id']]=matrix
     result=finish_solution(p,deepcopy(calculate_groups(p,base['seed'],selections)))
     require(not result['issues'],' ／ '.join(result['issues']))

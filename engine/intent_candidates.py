@@ -4,6 +4,7 @@ import re
 
 from .intent import anchor_features, face_for, grid_for, propose, require, solve_intent, validate, RULE_HASH
 from .layout import digest
+from .intent_design import grid as design_grid
 
 INSTRUCTIONS = '''あなたはMarq外装の設計補助者です。設計意図の原文と対象立面の実データを読み、
 歩行者からの圧迫感、入口の識別、立地文脈などの要望を解釈してください。
@@ -179,8 +180,7 @@ def design_schema():
     return value
 
 
-def design_context(spec,base,revision,fid,keep_official=False,release_wave=False):
-    from .intent_design import grid
+def design_context(spec,base,revision,fid,keep_official=False,release_wave=False,*,grid=design_grid):
     # Reuse the bounded context, but do not apply the old wave-only eligibility gate.
     summary=next(f for f in base['faces'] if f['face']==fid)
     face=face_for(spec,fid)

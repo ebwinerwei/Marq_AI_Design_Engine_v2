@@ -9,6 +9,8 @@ from engine.layout import solve,digest
 from engine.appearance import appearance, accent_hex, silver_hex
 from engine import jobs as artifact_jobs
 from engine import intent_runs
+from engine import workspaces, workspace_api, mailer
+import sys
 from engine.formats import dxf,xlsx,glb
 ROOT=Path(__file__).resolve().parent
 WEB=ROOT/'web'
@@ -50,9 +52,8 @@ def setup(resume=True):
         CREATE TABLE IF NOT EXISTS file(id text primary key,pid text,name text,sha text,size integer);
         CREATE TABLE IF NOT EXISTS task(id text primary key,pid text,n int,kind text,status text,msg text,args text,created datetime default current_timestamp,unique(pid,n,kind,args));
         """)
-        c.execute('CREATE TABLE IF NOT EXISTS intent_run_image(run_id TEXT,slot INTEGER,png TEXT,PRIMARY KEY(run_id,slot))')
-        if resume:intent_runs.setup(c)
-        else:c.execute("CREATE TABLE IF NOT EXISTS intent_run(id TEXT PRIMARY KEY,pid TEXT,n INTEGER,request TEXT,status TEXT,response TEXT,error TEXT)")
+        workspaces.setup(c)
+        intent_runs.setup(c,resume)
         if artifact_jobs.installed(c):pilot_jobs_active.set()
         if resume:
             legacy_filter=' and id not in (select id from artifact_lease)' if artifact_jobs.installed(c) else ''
@@ -71,8 +72,14 @@ def add_user(user,role,pwd):
 def audit(c,p,n,user,event):c.execute('insert into audit(pid,n,actor,action) values(?,?,?,?)',(p,n,user,event))
 def get_project(c,p,u):
     row=c.execute('select * from project where id=?',(p,)).fetchone()
+    if row and workspaces.glp(c,u,deployment_mode()):return row
+    root=workspaces.root_for(c,p)
+    if root and (root['managed'] or deployment_mode()):
+        workspaces.permission(c,root['id'],u,deployment=deployment_mode());return row
     allow(row and (u['role']=='admin' or c.execute('select 1 from membership where pid=? and name=?',(p,u['name'])).fetchone()))
     return row
+def deployment_mode():return (DATA/'deployment.enabled').exists()
+
 def config():return json.loads((DATA/'gateway.json').read_text()) if (DATA/'gateway.json').is_file() else {}
 def pilot_channels(cfg):
     channels={}
@@ -266,6 +273,9 @@ def run_job(key):
         with db() as c:
             c.execute('begin immediate')
             if not c.execute("select 1 from task where id=? and status='queued'",(key,)).fetchone():return
+            try:workspaces.check_task(c,key,deployment_mode())
+            except PermissionError:
+                c.execute("update task set status='failed',msg=? where id=? and status='queued'",('案件期限または権限が変更されたため実行を停止しました',key));return
             ownership=artifact_jobs.acquire(c,key,lease)
             if ownership=='wait':return
             if not c.execute("update task set status='running',msg=? where id=? and status='queued'",(lease,key)).rowcount:return
@@ -346,25 +356,42 @@ class Handler(BaseHTTPRequestHandler):
         route=path[len(PREFIX):]
         q=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
         if self.command=='POST':
-            n=int(self.headers.get('Content-Length','0'));need(0<=n<=(60*1024*1024 if route=='file' else (32 if route=='ai' else 6)*1024*1024),'ファイルサイズが上限を超えています')
+            n=int(self.headers.get('Content-Length','0'));need(0<=n<=(60*1024*1024 if route=='file' else (32 if route in ('ai','workspace-ai','workspace-asset') else 6)*1024*1024),'ファイルサイズが上限を超えています')
             data=self.rfile.read(n)
             b={} if route=='file' else json.loads(data or b'{}')
         else:b={}
         with db() as c:
-            team=c.execute('select count(*) from users').fetchone()[0]>0
+            deployed=deployment_mode()
+            team=deployed or c.execute('select count(*) from users where name not in (select name from email_identity)').fetchone()[0]>0
             u={'name':'local','role':'admin'} if not team else None
             session=self.headers.get('Cookie','');sm=re.search(r'(?:^|; *)made_s=([0-9a-f]+)',session)
-            if team and sm:
+            if sm:
                 user=c.execute('select u.name,u.role from sessions s join users u on u.name=s.name where s.key=? and expiry>?',(digest(sm[1]),time.time())).fetchone()
                 if user:u=dict(user)
+            if route=='email-code' and self.command=='POST':
+                self.reply(workspaces.request_code(c,b.get('email',''),self.client_address[0],config_path=DATA/'smtp.json'));return
+            if route=='email-login' and self.command=='POST':
+                username=workspaces.verify_code(c,b.get('email',''),b.get('code',''))
+                token=secrets.token_hex(32);c.execute('insert into sessions values(?,?,?)',(digest(token),username,int(time.time())+28800));c.commit()
+                self.reply({'ok':True},headers={'Set-Cookie':'made_s='+token+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800'+('; Secure' if deployed else '')});return
             if route=='login' and self.command=='POST':
+                allow(not deployed)
                 user=c.execute('select * from users where name=?',(b['name'],)).fetchone()
                 allow(user and hmac.compare_digest(hashlib.pbkdf2_hmac('sha256',b['password'].encode(),user['salt'].encode(),240000).hex(),user['hash']))
                 token=secrets.token_hex(32);c.execute('insert into sessions values(?,?,?)',(digest(token),user['name'],int(time.time())+28800));c.commit()
                 self.reply({'ok':True},headers={'Set-Cookie':'made_s='+token+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800'});return
-            if route=='me':self.reply(dict(user=u,team=team));return
+            if route=='me':self.reply(dict(user=u,team=bool(team or u and u['name']!='local'),emailLogin=deployed,glp=workspaces.glp(c,u,deployed)));return
             allow(u)
-            name=u['name'];role=u['role']
+            name=u['name'];role='admin' if workspaces.glp(c,u,deployed) else u['role']
+            if route in workspace_api.ROUTES:
+                # Commit before sending the response, including member/scene mutations.
+                from types import SimpleNamespace
+                def committed_reply(*args,**kwargs):c.commit();self.reply(*args,**kwargs)
+                workspace_api.handle(sys.modules[__name__],SimpleNamespace(command=self.command,reply=committed_reply),c,route,b,q,u,deployed);return
+            request_pid=q.get('pid',[b.get('pid','')])[0]
+            effective=workspaces.gate(c,route,self.command,request_pid,u,b,deployed)
+            if effective:role=effective
+            if route=='policy' and (deployed or c.execute('select 1 from email_identity where name=?',(name,)).fetchone()):allow(workspaces.glp(c,u,deployed))
             if route=='logout' and self.command=='POST':
                 if sm:c.execute('delete from sessions where key=?',(digest(sm[1]),))
                 self.reply({'ok':True},headers={'Set-Cookie':'made_s=; Max-Age=0; Path=/; SameSite=Strict'});return
@@ -397,12 +424,16 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute('insert or ignore into policies values(?,?,?,?,null,null)',(key,typ,js(contents),name))
                 audit(c,'@policy',0,name,'policy '+key);c.commit();self.reply({'id':key});return
             if self.command=='GET' and route=='projects':
-                query='select p.* from project p' if role=='admin' else 'select p.* from project p join membership m on p.id=m.pid where m.name=?'
-                self.reply([dict(v) for v in c.execute(query,() if role=='admin' else (name,))]);return
+                rows=[]
+                for v in c.execute('select * from project').fetchall():
+                    try:get_project(c,v['id'],u)
+                    except PermissionError:continue
+                    rows.append(dict(v))
+                self.reply(rows);return
             if route=='new' and self.command=='POST':
-                allow(role in ('admin','designer'));pid=code()
+                allow(not deployed and not c.execute('select 1 from email_identity where name=?',(name,)).fetchone());allow(role in ('admin','designer'));pid=code()
                 c.execute('insert into project values(?,?,0,?)',(pid,b['name'][:100],name));c.execute('insert into membership values(?,?)',(pid,name));c.commit()
-                self.reply(dict(id=pid));return
+                workspaces.setup(c);c.commit();self.reply(dict(id=pid));return
             if route=='migrate' and self.command=='POST':
                 from engine.legacy import migrate
                 self.reply(migrate(b['document']));return
@@ -431,8 +462,13 @@ class Handler(BaseHTTPRequestHandler):
                 source,base=json.loads(row['spec']),json.loads(row['result'])
                 need(b.get('resultId')==base['resultId'],'表示結果と元版が異なります。元版を保存してください')
                 if route=='height-source':
-                    self.reply(dict(faces=height_edit.catalog(source),locks=list(source.get('locks',{})),base=dict(base,appearance=appearance(source,base))));return
-                out=height_edit.prepare(source,base,b['request'],pid,b['n'])
+                    extra={}
+                    if 'rectangleReference' in b:
+                        from engine import rectangular_edit as rectangle
+                        ref=rectangle.reference_spec(c,pid,b['rectangleReference'],b['n'])
+                        extra['rectangle']=rectangle.describe(source,ref)
+                    self.reply(dict(**extra,faces=height_edit.catalog(source),locks=list(source.get('locks',{})),base=dict(base,appearance=appearance(source,base))));return
+                out=height_edit.preview(c,source,base,b['request'],pid,b['n'])
                 out['result']['appearance']=appearance(out['spec'],out['result'])
                 need(c.execute('select head from project where id=?',(pid,)).fetchone()[0]==b['n'],'計算中に元版が更新されました。最新版を開いてください')
                 self.reply(out);return
@@ -467,22 +503,33 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(dict(spec=next_spec,result=dict(result,appearance=appearance(next_spec,result))));return
             if self.command=='GET':
                 if route=='project':
-                    self.reply(dict(project=dict(project),revisions=[dict(x) for x in c.execute('select n,state,author from revision where pid=? order by n desc',(pid,))],audit=[dict(x) for x in c.execute('select * from audit where pid=? order by rowid desc limit 100',(pid,))],files=[dict(x) for x in c.execute('select * from file where pid=?',(pid,))],jobs=[dict(x) for x in c.execute('select * from task where pid=? order by rowid desc',(pid,))]));return
+                    self.reply(dict(project=dict(project),workspace=(dict(workspaces.root_for(c,pid)) if workspaces.root_for(c,pid) else None),permission=(workspaces.permission(c,workspaces.root_for(c,pid)['id'],u,deployment=deployed) if effective else None),revisions=[dict(x) for x in c.execute('select n,state,author from revision where pid=? order by n desc',(pid,))],audit=[dict(x) for x in c.execute('select * from audit where pid=? order by rowid desc limit 100',(pid,))],files=[dict(x) for x in c.execute('select * from file where pid=?',(pid,))],jobs=[dict(x) for x in c.execute('select * from task where pid=? order by rowid desc',(pid,))]));return
+                if route=='intent-history':
+                    self.reply(intent_runs.history(c,pid,q.get('faceId',[None])[0],int(q.get('before',[2**63-1])[0])));return
+                if route=='intent-history-detail':
+                    out=intent_runs.read(c,pid,q['id'][0],visible=True)
+                    saved=c.execute('SELECT spec,result FROM revision WHERE pid=? AND n=?',(pid,out['revision'])).fetchone()
+                    need(saved,'基準版がありません')
+                    spec=json.loads(saved['spec']);base=json.loads(saved['result'])
+                    self.reply(dict(out,spec=spec,base=dict(base,appearance=appearance(spec,base))));return
                 if route=='intent-run-latest':
                     from engine.intent_v3 import binding
                     current=c.execute('select spec,result from revision where pid=? and n=?',(pid,int(q['n'][0]))).fetchone();need(current,'保存版を選んでください')
                     spec=json.loads(current['spec']);current_result=json.loads(current['result']);match=None
                     for row in c.execute('select * from intent_run where pid=? order by rowid desc limit 50',(pid,)):
-                        request=json.loads(row['request']);response=json.loads(row['response'])
-                        if request['faceId']==q['faceId'][0] and request['basisHash']==binding(spec) and response.get('candidates'):
+                        request=json.loads(row['request'])
+                        if request['faceId']!=q['faceId'][0] or request['basisHash']!=binding(spec):continue
+                        response=intent_runs.read(c,pid,row['id'],visible=True)['response']
+                        if response.get('candidates'):
                             non_target=lambda result:[(v['id'],v['finish']) for v in result['pieces'] if v['face']!=q['faceId'][0]]
                             if non_target(response['candidates'][0]['result'])==non_target(current_result):match=row;break
                     need(match,'同じ設計条件の保存済み候補はありません')
-                    out=intent_runs.read(c,pid,match['id']);saved=c.execute('select spec,result from revision where pid=? and n=?',(pid,match['n'])).fetchone()
+                    out=intent_runs.read(c,pid,match['id'],visible=True);saved=c.execute('select spec,result from revision where pid=? and n=?',(pid,match['n'])).fetchone()
                     source=json.loads(saved['spec']);base=json.loads(saved['result']);out['base']=dict(base,appearance=appearance(source,base))
                     self.reply(out);return
                 if route=='intent-run':
-                    self.reply(intent_runs.read(c,pid,q['id'][0]));return
+                    key=q['id'][0] if 'id' in q else digest([pid,int(q['n'][0]),q['nonce'][0]])[:32]
+                    self.reply(intent_runs.read(c,pid,key,visible=True));return
                 if route=='revision':
                     rr=c.execute('select * from revision where pid=? and n=?',(pid,int(q['n'][0]))).fetchone();need(rr,'版がありません')
                     spec,result=json.loads(rr['spec']),json.loads(rr['result'])
@@ -515,19 +562,29 @@ class Handler(BaseHTTPRequestHandler):
                 for key in ('moduleEdits','intentDraft','intentDesignV2','intentDesignV3','forkedIntentResult'):spec.pop(key,None)
                 spec['mode']=b['mode'];result=solve(spec)
                 self.reply(dict(result,appearance=appearance(spec,result)));return
+            if route in ('intent-history-remove','intent-history-select') and self.command=='POST':
+                allow(role in ('admin','designer'))
+                if route=='intent-history-select':
+                    self.reply(intent_runs.candidate_for_action(c,pid,b));return
+                run=intent_runs.read(c,pid,b['id'])
+                need(any(v['candidateId']==b['candidateId'] for v in run['response'].get('candidates',[])),'対象候補がありません')
+                c.execute('INSERT OR IGNORE INTO intent_hidden VALUES(?,?)',(run['id'],b['candidateId']))
+                c.commit();self.reply(dict(ok=True));return
             if route in ('intent-run-start','intent-run-review','intent-run-stop'):
                 allow(role in ('admin','designer'))
                 cfg=config()
                 if route=='intent-run-stop':
                     run=intent_runs.read(c,pid,b['id'])
-                    c.execute("update intent_run set status='stopped' where id=?",(run['id'],));c.commit();self.reply({'ok':True});return
+                    c.execute("update intent_run set status='stopped' where id=? AND status IN ('queued','proposing','reviewQueued','reviewing')",(run['id'],));c.commit();self.reply({'ok':True});return
                 if route=='intent-run-start':
                     need(type(b.get('n')) is int and b['n']==project['head'] and b['n']>0,'最新版を保存してください')
                     row=c.execute('select spec,result from revision where pid=? and n=?',(pid,b['n'])).fetchone()
                     spec=json.loads(row['spec']);base=json.loads(row['result'])
                     authorized_channel(cfg,'intent' if cfg.get('intentMultimodal') else 'text',spec)
                     key,launch=intent_runs.start(c,pid,b['n'],b,cfg,spec,base)
-                    if launch:audit(c,pid,b['n'],name,'intent-v3 start '+key)
+                    if launch:
+                        audit(c,pid,b['n'],name,'intent-v3 start '+key)
+                        c.execute('insert or replace into task_actor values(?,?,?,?)',(key,pid,name,'ai'))
                     c.commit()
                     if launch:pool.submit(intent_runs.work,db,key,cfg,b['image'])
                 else:
@@ -543,6 +600,7 @@ class Handler(BaseHTTPRequestHandler):
                     need(run['provenance'].get('reviewAttempts',0)<2 or run['status'] not in ('candidates','reviewFailed'),'視覚確認は最大2回です。現在の図案を確認してください')
                     launch=c.execute("update intent_run set status='reviewQueued' where id=? and status in ('candidates','reviewFailed')",(key,)).rowcount
                     if launch:
+                        c.execute('insert or replace into task_actor values(?,?,?,?)',(key,pid,name,'ai'))
                         for i,item in enumerate(b['images'],1):c.execute('INSERT OR REPLACE INTO intent_run_image VALUES(?,?,?)',(key,i,item['image']))
                         request=run['provenance'];request['reviewImages']=hashes;request['reviewAttempts']=request.get('reviewAttempts',0)+1
                         c.execute('update intent_run set request=? where id=?',(js(request),key))
@@ -672,7 +730,10 @@ class Handler(BaseHTTPRequestHandler):
                 if spec.get('intentPlanVersion')==1:
                     from engine.intent import revision_dependencies
                     result['dependencies']=revision_dependencies(spec,result,None)
-                c.execute('insert into revision values(?,?,?,?,?,?)',(new,1,'draft',js(spec),js(result),name));audit(c,new,1,name,'fork '+pid);out=dict(id=new)
+                c.execute('insert into revision values(?,?,?,?,?,?)',(new,1,'draft',js(spec),js(result),name));audit(c,new,1,name,'fork '+pid)
+                root=workspaces.root_for(c,pid)
+                if root:c.execute('insert into building values(?,?)',(new,root['id']))
+                out=dict(id=new)
             elif route=='member':
                 allow(role=='admin');need(c.execute('select name from users where name=?',(b['name'],)).fetchone(),'登録済みユーザーを指定してください')
                 c.execute('insert or ignore into membership values(?,?)',(pid,b['name']));audit(c,pid,0,name,'member '+b['name']);out={'ok':True}
@@ -713,7 +774,7 @@ class Handler(BaseHTTPRequestHandler):
                 key=old[0] if old else row[0]
                 if pilot:
                     artifact_jobs.register(c,key);pilot_jobs_active.set()
-                audit(c,pid,n,name,'job '+key);c.commit();pool.submit(run_job,key);out=dict(id=key)
+                c.execute('insert or replace into task_actor values(?,?,?,?)',(key,pid,name,'export'));audit(c,pid,n,name,'job '+key);c.commit();pool.submit(run_job,key);out=dict(id=key)
             elif route=='jobStatus':
                 job=c.execute('select * from task where id=? and pid=?',(b['id'],pid)).fetchone();need(job,'発注がありません')
                 target=b['state'];valid={'queued':['cancelled'],'running':['cancelled'],'failed':['queued'],'cancelled':['queued'],'ready':['accepted'],'accepted':['proof'],'proof':['changes','delivered'],'changes':['proof'],'delivered':['verified']}
@@ -729,7 +790,8 @@ class Handler(BaseHTTPRequestHandler):
                 message=job['msg'] if target=='verified' else (b['asset'] if target=='delivered' else '')
                 need(c.execute('update task set status=?,msg=? where id=? and status=?',(target,message,job['id'],job['status'])).rowcount,'状態が更新されました')
                 audit(c,pid,job['n'],name,'order '+target);c.commit()
-                if target=='queued':pool.submit(run_job,job['id'])
+                if target=='queued':
+                    c.execute('insert or replace into task_actor values(?,?,?,?)',(job['id'],pid,name,'export'));c.commit();pool.submit(run_job,job['id'])
                 out={'ok':True}
             elif route=='ai':
                 allow(role in ('admin','designer','sales'));purpose=b['kind'];need(purpose in ('image','text'),'AI種別が不正です')
@@ -759,7 +821,9 @@ class Handler(BaseHTTPRequestHandler):
                     need(silver_hex(p)==silver_hex(saved),'ベース板の色を版に保存してください')
                     prompt=scene_prompt(saved['stock'],settings,environment,accent_hex(saved),silver_hex(saved))
                     payload.update(prompt=prompt,intent=prompt,environment=environment)
-                out=external(purpose,payload,p,cfg);audit(c,pid,project['head'],name,'gateway '+purpose)
+                out=external(purpose,payload,p,cfg)
+                if effective:workspaces.gate(c,route,self.command,pid,u,b,deployed)
+                audit(c,pid,project['head'],name,'gateway '+purpose)
             else:raise ValueError('未知の操作')
             c.commit();self.reply(out)
     def do_GET(self):self.guarded()
@@ -777,7 +841,18 @@ def main():
     ap=argparse.ArgumentParser();ap.add_argument('--port',type=int,default=8081);ap.add_argument('--data',type=Path,default=DATA);ap.add_argument('--open',action='store_true');ap.add_argument('--add-user',nargs=2,metavar=('NAME','ROLE'));ap.add_argument('--backup',type=Path);ap.add_argument('--configure-ai',action='store_true');ap.add_argument('--public-host',help='Approved reverse proxy host with optional port')
     ap.add_argument('--register-image-channel',action='store_true',help='Display the configured image channel')
     ap.add_argument('--restore',type=Path)
+    ap.add_argument('--enable-deployment',metavar='GLP_EMAIL',help='Enable mandatory email login and register a GLP administrator')
+    ap.add_argument('--add-glp-email',metavar='EMAIL',help='Register another GLP administrator (local maintenance only)')
+    ap.add_argument('--configure-email',action='store_true',help='Save SMTP settings locally; password input is hidden')
+    ap.add_argument('--check-email',action='store_true',help='Check SMTP TLS/authentication without sending email')
     a=ap.parse_args();DATA=a.data.resolve()
+    if a.configure_email or a.check_email:
+        try:
+            if a.configure_email:mailer.configure(DATA/'smtp.json')
+            if a.check_email:mailer.check_connection(DATA/'smtp.json')
+        except (EOFError,KeyboardInterrupt):ap.error('メール設定を中止しました')
+        except Exception as exc:ap.error(mailer.safe_error(exc))
+        return
     if a.register_image_channel:
         try:register_image_channel()
         except (ValueError,EOFError) as exc:ap.error(str(exc))
@@ -792,7 +867,7 @@ def main():
                 need('made.sqlite' in z.namelist(),'案件DBがありません')
                 for info in z.infolist():
                     nm=info.filename
-                    need(nm=='made.sqlite' or re.fullmatch(r'(?:files/[a-f0-9]{64}|[a-f0-9]{20}\.bin)',nm),'未知のバックアップ要素')
+                    need(nm in ('made.sqlite','deployment.enabled') or re.fullmatch(r'(?:files/[a-f0-9]{64}|[a-f0-9]{20}\.bin)',nm),'未知のバックアップ要素')
                     z.extract(info,folder)
             with sqlite3.connect(folder/'made.sqlite') as c:
                 need(c.execute('pragma integrity_check').fetchone()[0]=='ok','DBの整合性を確認できません');c.execute('delete from sessions')
@@ -800,10 +875,18 @@ def main():
                     for key,sha in c.execute('select id,sha256 from artifact_lease where sha256 is not null'):
                         obj=folder/(key+'.bin')
                         need(obj.is_file() and hashlib.sha256(obj.read_bytes()).hexdigest()==sha,'出力ファイル不整合')
+                if c.execute("select 1 from sqlite_master where name='workspace_asset'").fetchone():
+                    for sha, in c.execute('select distinct sha from workspace_asset'):need((folder/'files'/sha).is_file() and hashlib.sha256((folder/'files'/sha).read_bytes()).hexdigest()==sha,'配置画像の整合性を確認できません')
                 for sha, in c.execute('select distinct sha from file'):need((folder/'files'/sha).is_file() and hashlib.sha256((folder/'files'/sha).read_bytes()).hexdigest()==sha,'素材ファイル不整合')
             folder.rename(DATA)
         return
-    setup(resume=not (a.configure_ai or a.add_user or a.backup))
+    setup(resume=not (a.configure_ai or a.add_user or a.backup or a.enable_deployment or a.add_glp_email))
+    if a.enable_deployment or a.add_glp_email:
+        with db() as c:
+            workspaces.enroll(c,a.enable_deployment or a.add_glp_email,True)
+            if a.enable_deployment:c.execute('delete from sessions')
+        if a.enable_deployment:(DATA/'deployment.enabled').touch(mode=0o600)
+        print('GLP email registered. Configure SMTP with --configure-email or MADE_SMTP_* before email login.');return
     if a.configure_ai:
         print('Enter the models approved for this project. Empty entries disable that service.')
         cfg=dict(provider='openai',token=getpass.getpass('OpenAI API key: '),textModel=input('Text model: ').strip(),imageModel=input('Image edit model: ').strip(),approved=input('Enable external API calls for this service? type YES: ').strip()=='YES')
@@ -818,12 +901,12 @@ def main():
             with db() as c,sqlite3.connect(snap) as dest:c.backup(dest)
             with zipfile.ZipFile(a.backup,'x',zipfile.ZIP_DEFLATED) as z:
                 z.write(snap,'made.sqlite')
-                for f in list((DATA/'files').glob('*'))+list(DATA.glob('*.bin')):z.write(f,str(f.relative_to(DATA)))
+                for f in list((DATA/'files').glob('*'))+list(DATA.glob('*.bin'))+list(DATA.glob('deployment.enabled')):z.write(f,str(f.relative_to(DATA)))
         return
     http=PilotHTTPServer(('127.0.0.1',a.port),Handler)
     http.allowed_hosts={'localhost:'+str(a.port),'127.0.0.1:'+str(a.port)}
     if a.public_host:
-        with db() as c:need(c.execute('select count(*) from users').fetchone()[0]>0,'外部ホストには組織ユーザーの設定が必要です')
+        need(deployment_mode(),'外部公開には --enable-deployment でメール認証を有効にしてください')
         http.allowed_hosts.add(a.public_host)
     url='http://127.0.0.1:'+str(a.port);print('Marq M.A.D.E.  '+url,flush=True)
     if a.open:threading.Timer(.4,lambda:webbrowser.open(url)).start()

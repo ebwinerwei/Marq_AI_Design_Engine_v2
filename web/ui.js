@@ -12,7 +12,7 @@ import {propertyForm} from './property-form.js';
 import {masterForm,patternComparison} from './master-form.js';
 import {rectangularProject,field} from './project-forms.js';
 import {siteSize,placement,checkpointResidual,depthCamera} from './site-photo.js';
-import {colors,accentFinish,projectColors,draw3,render,lighting,loadModel,bindSurface,calibration,capture,capturePass,getCamera,setCamera,captureAlignmentLayer,projectWorldMM,resetModel,spaceView} from './view.js';
+import {colors,accentFinish,projectColors,draw3,frameBuilding,render,lighting,loadModel,bindSurface,calibration,capture,capturePass,getCamera,setCamera,captureAlignmentLayer,projectWorldMM,resetModel,spaceView} from './view.js';
 const $=id=>document.getElementById(id),prefix='/api/made/v1/',clone=v=>JSON.parse(JSON.stringify(v));
 const box=(x,y,w,h)=>[[x,y],[x+w,y],[x+w,y+h],[x,y+h]];
 function example(){
@@ -32,9 +32,10 @@ function requireHeightApplied(){if(heightInputsDiffer())throw Error('階高の�
 async function call(route,b){
  if(b!==undefined&&!['height-source','height-preview'].includes(route))requireHeightApplied();
  const res=await fetch(prefix+route,b===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Made-Request':'1'},body:JSON.stringify(b)});
+ if([502,503,504].includes(res.status))throw Object.assign(Error('サーバーに接続できません'),{status:res.status});
  const d=await res.json();if(!res.ok)throw Error(d.error||res.statusText);return d;
 }
-function handle(id,fn){$(id).onclick=async e=>{try{requireHeightApplied();await fn(e)}catch(err){status(err.message)}}}
+function handle(id,fn){$(id).onclick=async e=>{try{requireHeightApplied();if(['png','snap','photoOut','compose','aiImage'].includes(id))requireCalculatedSpans();await fn(e)}catch(err){status(err.message)}}}
 async function withAIStatus(buttonId,noticeId,message,run){
  const trigger=$(buttonId),notice=$(noticeId);
  if(trigger.disabled)return;
@@ -42,13 +43,13 @@ async function withAIStatus(buttonId,noticeId,message,run){
  try{return await run()}finally{trigger.disabled=false;notice.hidden=true;notice.textContent=''}
 }
 function node(tag,txt){const n=document.createElement(tag);if(txt!=null)n.textContent=txt;return n}
-function button(txt,fn){const b=node('button',txt);b.type='button';b.onclick=async()=>{try{if(!['heightChange','heightCancel'].includes(b.id))requireHeightApplied();await fn()}catch(e){status(e.message)}};return b}
+function button(txt,fn){const b=node('button',txt);b.type='button';b.onclick=async()=>{try{if(!['heightChange','heightCancel','rectChange','patternHistory'].includes(b.id))requireHeightApplied();await fn()}catch(e){status(e.message)}};return b}
 function selectOptions(el,rows){el.replaceChildren(...rows.map(([v,t])=>new Option(t,v)))}
 function download(name,data){const a=node('a');const local=data instanceof Blob;a.href=local?URL.createObjectURL(data):data;a.download=name;a.click();if(local)setTimeout(()=>URL.revokeObjectURL(a.href),2000)}
 const fileData=f=>new Promise((ok,no)=>{const fr=new FileReader();fr.onload=()=>ok(fr.result);fr.onerror=no;fr.readAsDataURL(f)});
 const image=url=>new Promise((ok,no)=>{const im=new Image();im.onload=()=>ok(im);im.onerror=()=>no(Error('画像を読み込めません'));im.src=url});
 async function modal(title,content,yes='適用'){
- const d=document.querySelector('dialog');$('dialogTitle').textContent=title;$('dialogContent').replaceChildren(content);$('confirm').textContent=yes;
+ const d=document.querySelector('dialog');d.returnValue='cancel';$('dialogTitle').textContent=title;$('dialogContent').replaceChildren(content);$('confirm').textContent=yes;
  d.querySelector('[value="cancel"]').hidden=yes==='閉じる';
  d.showModal();return new Promise(ok=>d.addEventListener('close',()=>ok(d.returnValue==='ok'),{once:true}));
 }
@@ -123,17 +124,41 @@ function paint(){
  ctx.restore();moduleUI?.draw();ctx.fillStyle='#38526a';ctx.font='18px sans-serif';ctx.textAlign='left';ctx.fillText(s.face+'立面  /  '+s.width.toLocaleString()+' × '+s.height.toLocaleString()+' mm',20,c.height-14);
 }
 function metrics(){if(p.intentPlanVersion)showIntentFacts(r.intentFacts);const s=r.faces.find(v=>v.face===p.faces[faceIndex].id)||r.faces[0];$('metric').replaceChildren(...[['モジュール',r.type],['原板 ID',s.panels],['仕上純量',(Object.values(s.finishes).reduce((a,b)=>a+b,0)/1e6).toFixed(2)+' m²'],['アクセント',s.ratio.toFixed(2)+' %'],['制約',r.status==='feasible'?(r.intentFacts?'計算済み':'適合候補'):'要確認']].map(([a,b])=>{const d=node('div');d.append(node('small',a),node('strong',b));return d}));$('meaning').textContent=r.meaning}
-let need3=true;
+let need3=true,fitRevision=null;
 async function calc({preservePhotoLayer=false}={}){
  read();const n=++serial;const result=await call('solve',{spec:p,pid});if(n!==serial)return false;
  if(!preservePhotoLayer||result.resultId!==r?.resultId)protectedLayer=null;
  r=result;need3=true;paint();metrics();if(active==='scene')view3();
  status(r.issues.join('\n')||'計算済み · '+r.resultId);return true;
 }
-function view3(){if(!r)return;try{if(need3){draw3(p,r,assetUrl);if(p.camera)setCamera(p.camera);need3=false}else render()}catch(e){status('3D表示：'+e.message+'。展開立面を利用できます。')}}
-async function page(id){if(active==='elevation'&&id!==active)clearRange();active=id;document.querySelectorAll('.page').forEach(s=>s.hidden=s.id!==id);document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b.dataset.view===id));if(id==='scene')view3();if(id==='review')await history()}
-document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>page(b.dataset.view).then(()=>{if(b.dataset.view==='photo'&&background)return compose()}).catch(e=>status(e.message)));
-for(const id of ['name','stock','mode','pitch','spans','scan','wave','tenant','limit','rules','seed','intent','consent'])$(id).onchange=()=>{try{requireHeightApplied();remember();read();if(id==='stock')syncAccent();status('条件変更済み。「割付を計算」で結果を更新します。')}catch(error){status(error.message)}};
+function view3(){if(!r)return;try{if(need3){draw3(p,r,assetUrl);if(fitRevision===r.resultId){frameBuilding();fitRevision=null}else if(p.camera)setCamera(p.camera);need3=false}else render()}catch(e){status('3D表示：'+e.message+'。展開立面を利用できます。')}}
+function spansAwaitCalculation(){
+ return !!r?.spanSource && p.faces.some(f=>JSON.stringify(f.spans)!==JSON.stringify(r.spanSource[f.id]));
+}
+function requireCalculatedSpans(){
+ if(spansAwaitCalculation())throw Error('柱スパンが未計算です。「割付を計算」で立面を更新してください。');
+}
+async function page(id){
+ if(['scene','photo'].includes(id)){requireHeightApplied();requireCalculatedSpans()}
+ if(active==='elevation'&&id!==active)clearRange();active=id;document.querySelectorAll('.page').forEach(s=>s.hidden=s.id!==id);document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b.dataset.view===id));if(id==='scene')view3();if(id==='review')await history()}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>page(b.dataset.view).then(()=>{if(active==='photo'&&b.dataset.view==='photo'&&background)return compose()}).catch(e=>status(e.message)));
+$('spans').onchange=()=>{
+ try{
+  requireHeightApplied();
+  const face=p.faces[faceIndex],next=$('spans').value.split(/[,、，]/).map(Number);
+  if(next.some(v=>!Number.isFinite(v)||v<=0))throw Error('正の柱スパンを指定してください');
+  const delta=next.reduce((a,b)=>a+b,0)-face.spans.reduce((a,b)=>a+b,0);
+  if(p.faces.length===4 && r?.appearance?.floor && Math.abs(delta)>25){
+   if(!window.confirm(`${face.id}面の終端が${Math.abs(delta)} mm移動し、隣接する壁の角が離れます。この面だけ変更しますか？ 全棟を変更する場合はキャンセルし「矩形建物の寸法を変更」を選んでください。`)){
+    $('spans').value=face.spans.join(',');return;
+   }
+  }
+  remember();
+  if(r&&!r.spanSource)r={...r,spanSource:Object.fromEntries(p.faces.map(f=>[f.id,[...f.spans]]))};
+  read();status('この面の柱スパンを変更しました。「割付を計算」で結果を更新してください。');
+ }catch(e){$('spans').value=p.faces[faceIndex].spans.join(',');status(e.message)}
+};
+for(const id of ['name','stock','mode','pitch','scan','wave','tenant','limit','rules','seed','intent','consent'])$(id).onchange=()=>{try{requireHeightApplied();remember();read();if(id==='stock')syncAccent();status('条件変更済み。「割付を計算」で結果を更新します。')}catch(error){status(error.message)}};
 function syncAccent(){
  const silver=projectColors(p).Silver.toUpperCase();
  $('silverPreset').value=['#E0E1E5','#BEC5CC'].includes(silver)?silver:'custom';
@@ -190,14 +215,30 @@ $('accentRGB').onchange=e=>{
  else $('accentError').textContent='RGBは0〜255の整数をカンマで3つ区切ってください。直前の色を使用しています。';
 };
 for(const id of ['sky','ambient','az','alt','shadow'])$(id).oninput=()=>{read();mark();lighting(p.light)};
-$('face').onchange=async()=>{try{read();faceIndex=+$('face').value;fields();refImg=null;await restoreReference();paint();if(r)metrics()}catch(e){$('face').value=faceIndex;status(e.message)}};
-handle('calc',calc);handle('undo',async()=>{if(!undo.length)return;const next=undo.at(-1);redo.push({spec:clone(p),result:r?clone(r):null});undo.pop();p=next.spec;r=next.result;faceIndex=Math.min(faceIndex,p.faces.length-1);fields();mark();need3=true;protectedLayer=null;paint();metrics();status('計算済み · '+r.resultId)});
-const redoButton=button('やり直す',async()=>{if(!redo.length)return;const next=redo.at(-1);undo.push({spec:clone(p),result:r?clone(r):null});redo.pop();p=next.spec;r=next.result;faceIndex=Math.min(faceIndex,p.faces.length-1);fields();mark();need3=true;protectedLayer=null;paint();metrics();status('計算済み · '+r.resultId)});redoButton.id='redo';$('undo').after(redoButton);
+$('face').onchange=async()=>{try{read();faceIndex=+$('face').value;fields();refImg=null;await restoreReference();paint();if(r)metrics();applyWorkspacePermissions()}catch(e){$('face').value=faceIndex;status(e.message)}};
+async function restoreEdit(from,to){
+ if(!from.length)return;
+ const next=from.pop(),rectBefore=p.heightEdit,rectAfter=next.spec.heightEdit;
+ const rectangleChanged=(rectBefore?.version===2||rectAfter?.version===2)&&JSON.stringify(rectBefore)!==JSON.stringify(rectAfter);
+ to.push({spec:clone(p),result:r?clone(r):null});
+ p=next.spec;r=next.result;faceIndex=Math.min(faceIndex,p.faces.length-1);
+ fields();mark();need3=true;protectedLayer=null;paint();
+ if(!r)return;
+ metrics();
+ if(rectangleChanged){
+  fitRevision=p.camera?null:r.resultId;
+  if(active==='scene')view3();
+  if(active==='photo'&&background)await compose();
+ }
+ status('計算済み · '+r.resultId);
+}
+handle('calc',calc);handle('undo',()=>restoreEdit(undo,redo));
+const redoButton=button('やり直す',()=>restoreEdit(redo,undo));redoButton.id='redo';$('undo').after(redoButton);
 function uv(e){const b=$('plan').getBoundingClientRect(),t=transform,c=$('plan');return [Math.round(((e.clientX-b.left)*c.width/b.width-t.ox)/t.k),Math.round(((e.clientY-b.top)*c.height/b.height-t.oy)/t.k)]}
 const hit=(pt,poly)=>{let yes=false;for(let i=0,j=poly.length-1;i<poly.length;j=i++){const [x,y]=poly[i],[X,Y]=poly[j];if((y>pt[1])!==(Y>pt[1])&&pt[0]<(X-x)*(pt[1]-y)/(Y-y)+x)yes=!yes}return yes};
 function clearRange(){
  selectedLogo=null;if(deleteLogo)deleteLogo.disabled=true;
- selectedEntrance=null;if(deleteEntrance)deleteEntrance.disabled=true;
+ selectedFeature=null;if(deleteEntrance)deleteEntrance.disabled=true;
  planDrag=null;
  $('editRange').getContext('2d').clearRect(0,0,$('editRange').width,$('editRange').height);
  $('rangeSize').textContent='';$('plan').style.cursor='';
@@ -253,7 +294,7 @@ function featureAt(face,point,brush){
  return null;
 }
 const clamp=(v,min,max)=>Math.max(min,Math.min(max,v));
-let selectedLogo=null,selectedEntrance=null;
+let selectedLogo=null,selectedFeature=null;
 const deleteLogo=button('選択したロゴを削除',async()=>{
  const selection=selectedLogo;
  if(!selection||pendingPlacement)return;
@@ -269,28 +310,42 @@ const deleteLogo=button('選択したロゴを削除',async()=>{
  }finally{pendingPlacement=null;deleteLogo.disabled=!selectedLogo}
 });
 deleteLogo.id='deleteLogo';deleteLogo.disabled=true;$('undo').before(deleteLogo);
+const featureNames={opening:'窓・扉',entrance:'入口',band:'連窓',smoke:'排煙窓',future:'将来開口',equipment:'設備・外階段',berth:'バース'};
+function mayEditDesign(){
+ return record?.permission?record.permission.caps.includes('edit'):['admin','designer'].includes(user?.role);
+}
+function featureName(item){
+ return featureNames[item.kind]+(item.kind==='berth'?' '+String(item.number).padStart(3,'0'):'');
+}
+function selectFeature(item){
+ selectedFeature=item;
+ deleteEntrance.textContent='選択した'+featureName(item)+'を削除';
+ deleteEntrance.disabled=!mayEditDesign();
+}
 const deleteEntrance=button('選択した入口を削除',async()=>{
- const selection=selectedEntrance;
- if(!selection||pendingPlacement)return;
- const owner=p,stamp=serial,face=p.faces[faceIndex],index=face.features.indexOf(selection);
+ const selection=selectedFeature;
+ if(!selection||pendingPlacement||!mayEditDesign())return;
+ const owner=p,project=pid,stamp=serial,face=p.faces[faceIndex],brush=$('brush').value,index=face.features.indexOf(selection);
+ const current=()=>owner===p&&project===pid&&stamp===serial&&face===p.faces[faceIndex]&&selection===selectedFeature&&brush===$('brush').value&&active==='elevation'&&mayEditDesign();
  if(index<0)return;
- const next=clone(p),hasIntent=!!(next.intentDraft||next.intentDesignV2||next.intentDesignV3||next.forkedIntentResult);
- if(hasIntent){
-  const message=node('p','入口の削除で意図計画の前提が変わります。適用中の意図計画を解除して入口を削除し、通常の配列で再計算します。配色も変わる可能性があります。保存済みの版は変更されません。「戻す」で入口と意図計画を復元できます。');
-  if(!await modal('意図計画を解除して入口を削除',message))return;
+ const name=featureName(selection),next=clone(p);
+ const bindings=['intentDraft','intentDesignV2','intentDesignV3','forkedIntentResult','moduleEdits'];
+ if(bindings.some(key=>next[key])){
+  const detail=next.moduleEdits?'手動モジュール調整も解除されます。':'';
+  if(!await modal('意図計画を解除して'+name+'を削除',node('p','部材を削除して通常の配列で再計算します。'+detail+'配色も変わる可能性があります。「戻す」で復元できます。')))return;
+  for(const key of [...bindings,'aiNarrative','designConcept'])delete next[key];
  }
- if(owner!==p||stamp!==serial||face!==p.faces[faceIndex]||selection!==selectedEntrance||pendingPlacement)return;
+ if(!current()||pendingPlacement)return;
  next.faces[faceIndex].features.splice(index,1);
- if(hasIntent){delete next.intentDraft;delete next.intentDesignV2;delete next.intentDesignV3;delete next.forkedIntentResult}
  deleteEntrance.disabled=true;
  try{
-  status('入口の削除を確認中…');
+  status(name+'の削除を確認中…');
   pendingPlacement=call('solve',{spec:next,pid});const result=await pendingPlacement;
-  if(owner!==p||stamp!==serial||face!==p.faces[faceIndex])return;
+  if(!current())return;
   remember();p=next;r=result;protectedLayer=null;need3=true;clearRange();paint();metrics();syncIntentPanel();
-  $('inspect').textContent='入口を削除しました。';
-  status('入口を削除しました。「戻す」で復元できます。'+(hasIntent?'意図計画は解除しました。必要に応じて意図から候補を作り直してください。':'')+'版を保存してください');
- }finally{pendingPlacement=null;deleteEntrance.disabled=!selectedEntrance}
+  $('inspect').textContent=name+'を削除しました。';
+  status(name+'を削除しました。「戻す」で復元できます。版を保存してください');
+ }finally{pendingPlacement=null;deleteEntrance.disabled=!selectedFeature||!mayEditDesign()}
 });
 deleteEntrance.id='deleteEntrance';deleteEntrance.disabled=true;$('undo').before(deleteEntrance);
 function logoHandle(point){
@@ -320,7 +375,7 @@ $('plan').onpointerdown=e=>{
  clearRange();
  const brush=$('brush').value,item=resizeCorner>=0?resizeItem:featureAt(f,from,brush);
  if(item?.kind==='logo'){selectedLogo=item;deleteLogo.disabled=false;drawRange(item.poly,from)}
- if(item?.kind==='entrance'){selectedEntrance=item;deleteEntrance.disabled=false;drawRange(item.poly,from)}
+ if(item&&featureNames[item.kind]&&(brush!=='inspect'||item.kind==='entrance')){selectFeature(item);drawRange(item.poly,from)}
  planDrag={id:e.pointerId,from,f,s,brush,item,resizeCorner,owner:p,stamp:serial,clientX:e.clientX,clientY:e.clientY};
  $('plan').setPointerCapture(e.pointerId);
  if(brush!=='inspect')drawRange(item?.poly||[],from);
@@ -347,12 +402,13 @@ $('plan').onpointerup=async e=>{let solving=false;try{
  planDrag=null;
  const {brush:b,f,s,item}=d,to=uv(e);
  if(d.owner!==p||d.stamp!==serial||f!==p.faces[faceIndex]){clearRange();return}
+ if(!item&&featureNames[b]&&Math.hypot(e.clientX-d.clientX,e.clientY-d.clientY)<4){clearRange();return}
  const inspectClick=b==='inspect'&&(!item||Math.hypot(e.clientX-d.clientX,e.clientY-d.clientY)<4);
  if(item?.kind==='logo'&&Math.hypot(e.clientX-d.clientX,e.clientY-d.clientY)<4){
   drawRange(item.poly,to);$('inspect').textContent='ロゴを選択しました。四隅をドラッグして等比拡大・縮小、本体をドラッグして移動できます。';return;
  }
- if(item?.kind==='entrance'&&Math.hypot(e.clientX-d.clientX,e.clientY-d.clientY)<4){
-  drawRange(item.poly,to);$('inspect').textContent='入口を選択しました。本体をドラッグして移動、または「選択した入口を削除」で削除できます。';return;
+ if(item&&selectedFeature===item&&Math.hypot(e.clientX-d.clientX,e.clientY-d.clientY)<4){
+  drawRange(item.poly,to);$('inspect').textContent=featureName(item)+'を選択しました。本体をドラッグして移動できます。';return;
  }
  if(inspectClick){const a=r.pieces.find(a=>a.face===f.id&&hit(to,a.poly));if(a){
   const panel=r.pieces.filter(q=>q.panel===a.panel),net=panel.reduce((sum,q)=>sum+q.area,0);
@@ -376,9 +432,9 @@ $('plan').onpointerup=async e=>{let solving=false;try{
  if(d.owner!==p||d.stamp!==serial||f!==p.faces[faceIndex]||active!=='elevation'||d.brush!==$('brush').value)return;
  remember();if(item)f.features[index]=feature;else f.features.push(feature);
  if(feature.kind==='logo')selectedLogo=feature;
- if(feature.kind==='entrance'){selectedEntrance=feature;deleteEntrance.disabled=false}
+ if(featureNames[feature.kind]&&(b!=='inspect'||feature.kind==='entrance'))selectFeature(feature);
  r=result;protectedLayer=null;need3=true;paint();metrics();status(r.issues.join('／')||'配置を更新しました。版を保存してください');
- if(feature.kind==='logo'||feature.kind==='entrance')drawRange(feature.poly,to);
+ if(feature.kind==='logo'||selectedFeature===feature)drawRange(feature.poly,to);
  }catch(e){clearRange();status(e.message)}finally{if(solving)pendingPlacement=null}};
 handle('outline',()=>{outline=[];status('展開図で輪郭頂点を順番に指定し、「輪郭を確定」を押してください')});
 handle('finishOutline',async()=>{if(!outline||outline.length<3)throw Error('3点以上指定してください');remember();p.faces[faceIndex].outline=outline;outline=null;clearRange();await calc()});
@@ -400,7 +456,7 @@ function onfile(id,fn){$(id).onchange=async e=>{const f=e.target.files[0];e.targ
 onfile('ref',async f=>{const k=await uploadFile(f);p.faces[faceIndex].reference=k;await restoreReference();paint()});
 async function showModel(bytes,name,key){await page('scene');const report=await loadModel(bytes,name,key,p.model?.transform);modelLoaded=key;if(p.camera)setCamera(p.camera);status(report.triangles.toLocaleString()+' triangles · 基準面の2点で実寸を合わせてください')}
 onfile('model',async f=>{if(f.size>50*1024*1024)throw Error('50 MB以下の静的モデルを選択してください');const key=await uploadFile(f);p.model={key,name:f.name};await showModel(await f.arrayBuffer(),f.name,key)});
-handle('sampleModel',async()=>{const data=await(await fetch('building01.json')).json();const div=node('p','実測4立面を独立した新規案件として開きます。現在の未保存作業は先に保存してください。');if(!await modal('building01 実モデル検証',div,'開く'))return;resetModel();pid=null;head=opened=faceIndex=0;refImg=plate=protectedLayer=background=null;undo=[];redo=[];p=data;mark();fields();await calc();await showModel(await (await fetch('building01_facade_clean.glb')).arrayBuffer(),p.model.name,'sample')});
+handle('sampleModel',async()=>{const data=await(await fetch('building01.json')).json();const div=node('p','実測4立面を独立した新規案件として開きます。現在の未保存作業は先に保存してください。');if(!await modal('building01 実モデル検証',div,'開く'))return;const samplePid=record?.permission?(await call('workspace-building',{wid:record.workspace.id,name:data.name})).id:null;resetModel();pid=samplePid;head=opened=faceIndex=0;refImg=plate=protectedLayer=background=null;undo=[];redo=[];p=data;mark();fields();await calc();await showModel(await (await fetch('building01_facade_clean.glb')).arrayBuffer(),p.model.name,'sample')});
 handle('bind',async()=>{await page('scene');const f=p.faces[faceIndex],s=r.faces.find(a=>a.face===f.id);calibration(f,s.height,tr=>{p.model.transform=tr;mark();status('2点の基準を保存しました。別の軸距と高さも確認してください')},status)});
 handle('snap',()=>download('Marq-view.png',capture()));
 onfile('background',async f=>{plate=null;protectedLayer=null;p.photo={background:await uploadFile(f)};background=await image(await fileData(f));syncPhotoView();await compose()});
@@ -628,7 +684,7 @@ alignment.addEventListener('wheel',e=>{
  const delta=e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?alignment.clientHeight:1);
  setPlacement('scale',Number($('scale').value)*Math.exp(-delta*.002));updateAlignment();
 },{passive:false});
-handle('compose',async()=>{if(p.photo?.heightReviewRequired&&!await modal('新寸法の合成を確認',node('p','建物の高さが変わっています。位置・縮尺・前景Maskを確認しましたか？旧AI画像は旧寸法のまま保存されます。'),'確認して合成'))return;$('photoView').value='design';protectedLayer=null;p.camera=getCamera()||p.camera;delete p.photo?.binding;await compose();if(p.photo)delete p.photo.heightReviewRequired;syncPhotoView();mark()});
+handle('compose',async()=>{if(p.photo?.heightReviewRequired&&!await modal('新寸法の合成を確認',node('p','建物の寸法が変わっています。位置・縮尺・前景Maskを確認しましたか？旧AI画像は旧寸法のまま保存されます。'),'確認して合成'))return;$('photoView').value='design';protectedLayer=null;p.camera=getCamera()||p.camera;delete p.photo?.binding;await compose();if(p.photo)delete p.photo.heightReviewRequired;syncPhotoView();mark()});
 for(const id of ['cx','cy','scale'])$(id).oninput=()=>{$('photoView').value='design';mark();compose().catch(e=>status(e.message))};
 function registrationBinding(){
  const frame=protectedLayer.alignmentFrame;
@@ -900,7 +956,7 @@ function legacy(d){
  if(d.schema==='made-project-3')return d;
  const q=example();q.name='既存案からの検討';
  if(d.schema==='marq-pattern-v1'){if(!Array.isArray(d.cells)||!d.params||d.cells.length!==d.params.cols*d.params.rows||d.cells.length>200000)throw Error('自由図案の形式が不正です');q.visualReference=d;q.importReview='自由図案は検討参考。ルールとの対応は未確認です';return q}
- return call('migrate',{document:d});
+ return call('migrate',{document:d,pid});
 }
 onfile('jsonIn',async f=>{
  const doc=JSON.parse(await f.text());
@@ -912,7 +968,7 @@ onfile('jsonIn',async f=>{
   const branch=await call('fork',{pid:doc.project,n,name:source.spec.name+' 複製'});
   resetModel();modelLoaded=null;pid=branch.id;await history();await openRev(1);return;
  }
- const q=await legacy(doc);await call('solve',{spec:q});resetModel();modelLoaded=null;p=q;pid=null;opened=head=faceIndex=0;undo=[];redo=[];refImg=background=plate=protectedLayer=null;fields();mark();await calc();status('新しい草案として読込。'+(q.importReview||'素材は再関連付けが必要です。'))});
+ const q=await legacy(doc);const importedPid=record?.permission?(await call('workspace-building',{wid:record.workspace.id,name:q.name})).id:null;await call('solve',{spec:q,pid:importedPid});resetModel();modelLoaded=null;p=q;pid=importedPid;opened=head=faceIndex=0;undo=[];redo=[];refImg=background=plate=protectedLayer=null;fields();mark();await calc();status('新しい草案として読込。'+(q.importReview||'素材は再関連付けが必要です。'))});
 async function history(){
  if(!pid){$('history').textContent='版を保存すると比較・出力できます。';$('jobs').replaceChildren();return}
  const owner=pid,latest=await call('project?pid='+owner);if(owner!==pid)return;record=latest;const list=node('select');list.id='revSelect';selectOptions(list,record.revisions.map(v=>[v.n,'r'+v.n+' · '+v.state+' · '+v.author]));if(opened)list.value=opened;
@@ -925,14 +981,14 @@ async function history(){
  else if(j.msg&&j.status!=='running')el.append(node('span',j.msg));return el}));
 }
 async function openRev(n){
- const owner=pid,rr=await call('revision?pid='+owner+'&n='+n);if(owner!==pid)return;p=rr.spec;r=rr.result;opened=n;head=record?.project?.head??n;faceIndex=0;dirty=false;need3=true;undo=[];redo=[];fields();await restoreReference();paint();metrics();$('version').textContent='r'+n+' · '+rr.state;
+ const owner=pid,rr=await call('revision?pid='+owner+'&n='+n);if(owner!==pid)return;p=rr.spec;r=rr.result;fitRevision=p.heightEdit?.version===2&&!p.camera?r.resultId:null;opened=n;head=record?.project?.head??n;faceIndex=0;dirty=false;need3=true;undo=[];redo=[];fields();await restoreReference();paint();metrics();$('version').textContent='r'+n+' · '+rr.state;applyWorkspacePermissions();
  protectedLayer=plate=background=null;occlusion=p.photo?.occlusion?{id:p.photo.occlusion,layer:await image(assetUrl(p.photo.occlusion))}:null;if(p.photo?.edited)plate=await image(assetUrl(p.photo.edited));foreground=p.photo?.foreground?await image(assetUrl(p.photo.foreground)):null;if(p.photo?.background){background=await image(assetUrl(p.photo.background));for(const id of ['cx','cy','scale'])$(id).value=p.photo[id]??$(id).value}
  if(modelLoaded&&modelLoaded!==p.model?.key){resetModel();modelLoaded=null}
  if(p.model?.key){const k=p.model.key,src=k==='sample'?'building01_facade_clean.glb':assetUrl(k);await showModel(await (await fetch(src)).arrayBuffer(),p.model.name,k)}
- status('保存版を読み込みました');await history()
+ if(active==='scene')view3();status('保存版を読み込みました');await history()
 }
-handle('save',async()=>{if(pendingPlacement)await pendingPlacement;read();if(p.photo?.final)p.photo.view=$('photoView').value;p.camera=getCamera()||p.camera||null;await ensureProject();const s=await call('save',{pid,expectedRevision:head,spec:p});opened=head=s.n;dirty=false;await calc({preservePhotoLayer:active==='photo'});$('version').textContent='r'+opened+' · draft';await history();status('r'+opened+' を保存しました')});
-handle('projectList',async()=>{const list=await call('projects'),el=node('select');selectOptions(el,[['','＋ 新規案件'],...list.map(v=>[v.id,v.name+' · r'+v.head])]);if(await modal('案件を開く',el)){if(!el.value)return actualProject();resetModel();modelLoaded=null;pid=el.value||null;faceIndex=opened=head=0;
+handle('save',async()=>{if(pendingPlacement)await pendingPlacement;read();if(p.photo?.final)p.photo.view=$('photoView').value;if(fitRevision!==r.resultId)p.camera=getCamera()||p.camera||null;await ensureProject();const s=await call('save',{pid,expectedRevision:head,spec:p});opened=head=s.n;dirty=false;await calc({preservePhotoLayer:active==='photo'});$('version').textContent='r'+opened+' · draft';await history();status('r'+opened+' を保存しました')});
+handle('projectList',async()=>{const list=await call('projects'),el=node('select');selectOptions(el,[['','＋ 新規案件'],...list.map(v=>[v.id,v.name+' · r'+v.head])]);if(await modal('案件を開く',el)){if(!el.value)return actualProject();if(record?.permission){location.href='index.html?pid='+encodeURIComponent(el.value);return}resetModel();modelLoaded=null;pid=el.value||null;faceIndex=opened=head=0;
  if(pid){await history();head=record.project.head;if(head){await openRev(head);return}}p=example();undo=[];redo=[];refImg=plate=protectedLayer=background=null;fields();mark();await calc();await history()}});
 function chosen(){const n=Number($('revSelect')?.value||opened);if(!pid||!n)throw Error('先に版を保存してください');return n}
 handle('submit',async()=>{await call('review',{pid,n:chosen(),state:'review'});await history();status('照査に回しました')});
@@ -956,7 +1012,7 @@ handle('approve',async()=>{
  if(owner!==pid)throw Error('案件が切り替わりました');
  await call('review',{pid:owner,n,state:'approved',evidence:evidence.value.trim()});await history();status('r'+n+' の承認を記録しました')
 });
-handle('compare',async()=>{await calc();const rr=await call('revision?pid='+pid+'&n='+chosen()),old=new Map(rr.result.pieces.map(a=>[a.id,a])),curr=new Map(r.pieces.map(a=>[a.id,a]));let add=0,del=0,change=0;
+handle('compare',async()=>{if(!record?.permission||record.permission.caps.includes('edit'))await calc();const rr=await call('revision?pid='+pid+'&n='+chosen()),old=new Map(rr.result.pieces.map(a=>[a.id,a])),curr=new Map(r.pieces.map(a=>[a.id,a]));let add=0,del=0,change=0;
  for(const [k,v] of curr){if(!old.has(k))add++;else if(JSON.stringify(v)!==JSON.stringify(old.get(k)))change++}for(const k of old.keys())if(!curr.has(k))del++;
  $('diff').textContent='追加 '+add+' / 削除 '+del+' / 変更 '+change+' 図形片\n'+r.faces.map(f=>f.face+'　'+(rr.result.faces.find(v=>v.face===f.face)?.ratio||0).toFixed(2)+'% → '+f.ratio.toFixed(2)+'%').join('\n')});
 document.querySelectorAll('[data-export]').forEach(b=>b.onclick=async()=>{try{const n=chosen(),kind=b.dataset.export;let args={};
@@ -968,9 +1024,26 @@ document.querySelectorAll('[data-export]').forEach(b=>b.onclick=async()=>{try{co
  }catch(e){status(e.message)}});
 handle('refresh',history);handle('member',()=>editText('登録済みユーザー名','',async name=>{await call('member',{pid,name});await history()}));
 async function init(){
- const me=await call('me');if(!me.user){const div=node('div'),u=node('input'),pw=node('input');pw.type='password';u.placeholder='ユーザー名';pw.placeholder='パスワード';div.append(u,pw);if(!await modal('ログイン',div))throw Error('再読み込みでログインできます');await call('login',{name:u.value,password:pw.value});return init()}
- user=me.user;if(me.team){document.querySelector('header div').append(button('ログアウト',async()=>{await call('logout',{});location.reload()}))}fields();await calc();
+ const me=await call('me');if(!me.user&&me.emailLogin){location.href='workspaces.html';return}if(!me.user){const div=node('div'),u=node('input'),pw=node('input');pw.type='password';u.placeholder='ユーザー名';pw.placeholder='パスワード';div.append(u,pw);if(!await modal('ログイン',div))throw Error('再読み込みでログインできます');await call('login',{name:u.value,password:pw.value});return init()}
+ user=me.user;if(me.team){document.querySelector('header div').append(button('ログアウト',async()=>{await call('logout',{});location.reload()}))}
+ const requested=new URLSearchParams(location.search).get('pid');
+ if(requested){pid=requested;await history();if(record.project.head){await openRev(record.project.head)}else{p.name=record.project.name;fields();if(!record.permission||record.permission.caps.includes('edit'))await calc();else status('保存版がありません。設計担当者が版を保存すると表示できます。')}applyWorkspacePermissions();return}
+ if(me.emailLogin){location.href='workspaces.html';return}
+ fields();await calc();
 }
+function applyWorkspacePermissions(){
+ const permissions=record?.permission;if(!permissions)return;
+ const caps=permissions.caps||[],edit=caps.includes('edit');
+ if(!edit){
+  document.querySelectorAll('aside input,aside select,aside button,#elevation input,#elevation select,#elevation button,#photo input,#photo button,#photo select').forEach(e=>e.disabled=true);
+  $('patternHistory').disabled=false;$('face').disabled=false;$('plan').style.pointerEvents='none';$('editRange').style.pointerEvents='none';$('save').disabled=true;
+ }
+ for(const id of ['aiImage','aiText','intentApply'])if($(id)&&!caps.includes('ai'))$(id).disabled=true;
+ document.querySelectorAll('[data-export]').forEach(e=>e.disabled=!caps.includes('export'));
+ for(const id of ['png','snap','photoOut','recoverRaw','jsonOut'])if($(id)&&!caps.includes('export'))$(id).disabled=true;
+ $('approve').disabled=!caps.includes('review');$('submit').disabled=!edit;$('member').hidden=true;
+}
+
 init().catch(e=>status(e.message));
 const managePolicy=button('基準・カタログ版の管理',async()=>{
  const rows=await call('policies'),div=node('div');
@@ -1147,7 +1220,12 @@ async function actualProject(){
  div.append(node('p','矩形の4立面を作成します。現在の編集を残す場合は先に版を保存してください。'));
  if(!await modal('基準図から新規案件を作成',div,'新規作成'))return;
  const spec=rectangularProject(example(),Object.fromEntries(Object.entries(inputs).map(([k,i])=>[k,i.value])));
- await call('solve',{spec});resetModel();modelLoaded=null;p=spec;r=null;pid=record=null;opened=head=faceIndex=0;
+ let nextPid=null;
+ if(record?.permission){
+  const root=record.workspace.id;
+  nextPid=head===0?pid:(await call('workspace-building',{wid:root,name:spec.name})).id;
+ }
+ await call('solve',{spec,pid:nextPid});resetModel();modelLoaded=null;p=spec;r=null;pid=nextPid;record=null;opened=head=faceIndex=0;
  refImg=background=plate=protectedLayer=foreground=outline=null;undo=[];redo=[];fields();mark();await calc();await page('elevation');await history();status('新規案件を開始しました。開口・ロゴを入力して版を保存してください')
 }
 $('projectList').before(button('基準図から新規',actualProject));
@@ -1182,6 +1260,13 @@ $('wave').after(button('余白・領域別の波形',async()=>{
 $('rules').parentElement.after(button('A/B/C 位図・公式配列を照合',async()=>{const div=node('div');patternComparison(div,await call('patterns'));await modal('主指南 P.18・20 と提案書の照合',div,'閉じる')}));
 
 // V3 runs only from a saved baseline; late completions never replace another draft.
+function adoptPattern(run,chosen){
+ const owner=p;
+ remember();p={...p,intentDesignV3:{runId:run.id,candidateId:chosen.candidateId,basisHash:run.provenance.basisHash},intentKeepOfficial:false,aiNarrative:chosen.visual?.reason||chosen.rationale,designConcept:conceptFor(owner,chosen)};
+ for(const key of ['moduleEdits','intentDraft','intentDesignV2','forkedIntentResult'])delete p[key];
+ r=chosen.result;need3=true;protectedLayer=null;fields();paint();metrics();
+ status('選択した図案を適用しました。2D・3Dと意匠概念書を確認し、版を保存してください。「戻す」で採用前に戻せます。');
+}
 async function planPatterns(){
  if(intentBusy)return;
  await page('elevation');
@@ -1191,6 +1276,7 @@ async function planPatterns(){
  const owner=p,project=pid,revision=opened,stamp=serial,face=p.faces[faceIndex].id,base=r;
  const current=()=>p===owner&&pid===project&&opened===revision&&serial===stamp&&p.faces[faceIndex].id===face;
  const settings=node('div');settings.append(node('p','保存版の設計意図、立面図、寸法・開口・固定板・色を設定済みAIへ送信します。通常2回のAPI処理です。現場写真は送信しません。'));
+ if(owner.moduleEdits)settings.append(node('p','採用すると、基準版の手動モジュール調整は候補の配色に置き換わります。'));
  const label=node('label'),permit=node('input');permit.type='checkbox';label.append(permit,document.createTextNode('この検討で立面図の外部送信を許可する'));settings.append(label);
  const policy=node('select');for(const [v,t] of [['auto','自由に図案を探索'],['keep','現在の色量を保つ'],['increase','強調面積を増やす'],['reduce','強調面積を減らす']])policy.append(new Option(t,v));
  const tolerance=node('input');tolerance.type='number';tolerance.min=0;tolerance.max=100;tolerance.placeholder='保持の許容差 %（自分で指定）';tolerance.hidden=true;policy.onchange=()=>tolerance.hidden=policy.value!=='keep';
@@ -1206,20 +1292,46 @@ async function planPatterns(){
  if(logoReady.some(ready=>ready===false))throw Error('登録ロゴを読み込めません。素材を確認して再実行してください');
  if(!current())return;
  const sourceImage=intentImage(base,face,colors,logo),triggers=['intentApply','intentLegacy','aiText','planIntent'].map($),progress=$('intentProgress');
+ const disabledBefore=triggers.map(b=>b.disabled);
  intentBusy=true;triggers.forEach(b=>b.disabled=true);
  let cancelled=false,run,panel,direction=null,reviewing=false;
  const cancelButton=button('検討を中止',()=>{cancelled=true;status('検討を中止しました。送信済みの処理は取り消せない場合があります。')});progress.after(cancelButton);
- const alive=()=>!cancelled&&current();const pause=()=>new Promise(resolve=>setTimeout(resolve,700));
+ const alive=()=>!cancelled&&current()&&active==='elevation';const pause=()=>new Promise(resolve=>setTimeout(resolve,700));
+ const showProgress=text=>{if(progress.textContent!==text)progress.textContent=text};
+ const temporary=err=>err instanceof TypeError||[502,503,504].includes(err.status);
+ const lookup=key=>'intent-run?'+new URLSearchParams({pid:project,id:key});
+ async function poll(route,waiting,lost){
+  while(waiting()){
+   await pause();if(!waiting())return null;
+   try{return await call(route)}
+   catch(err){if(!temporary(err))throw err;lost()}
+  }
+  return null;
+ }
  try{
   while(alive()){
-   progress.hidden=false;progress.textContent='AIが立面画像と設計意図を読み、異なる構成方針を検討しています…';
-   run=await call('intent-run-start',{pid:project,n:revision,faceId:face,nonce:crypto.randomUUID(),image:sourceImage,imageConsent:true,areaPolicy,releaseOfficial:!!release,releaseWaveSequence:!!release,direction});
-   while(alive()&&['queued','proposing'].includes(run.status)){await pause();run=await call('intent-run?pid='+encodeURIComponent(project)+'&id='+run.id)}
+   run=null;progress.hidden=false;progress.classList.add('pattern-working');showProgress('提案の準備中です…');
+   const nonce=crypto.randomUUID(),lost=()=>showProgress('進捗を取得できません。再接続を待っています…');
+   try{
+    run=await call('intent-run-start',{pid:project,n:revision,faceId:face,nonce,image:sourceImage,imageConsent:true,areaPolicy,releaseOfficial:!!release,releaseWaveSequence:!!release,direction});
+   }catch(err){
+    if(!temporary(err))throw err;
+    lost();
+    run=await poll('intent-run?'+new URLSearchParams({pid:project,n:revision,nonce}),alive,lost);
+    if(!run)break;
+   }
+   while(alive()&&['queued','proposing'].includes(run.status)){
+    showProgress(run.phase==='solver'?'数理モデルが標準モジュールを配置し、設計条件と案の違いを確認しています…':
+     run.phase==='ai'?'AIが設計意図と立面図から配色方針を検討しています…':'提案の準備中です…');
+    const next=await poll(lookup(run.id),alive,lost);
+    if(next)run=next;
+   }
    if(!alive())break;
    if(!['candidates','complete','reviewFailed'].includes(run.status))throw Error(run.error||'候補を取得できませんでした');
    progress.hidden=true;
    panel=patternDialog({run,base,spec:owner,face,colors,logo,confirm:$('confirm'),isCurrent:alive,
-    reference:mode=>call('intent-reference',{pid:project,n:revision,mode}),retryReview:()=>runReview()});
+    reference:mode=>call('intent-reference',{pid:project,n:revision,mode}),retryReview:()=>runReview(),
+    stopReview:()=>{cancelled=true;status('視覚評価を中止します。保存済みの候補は提案履歴から確認できます。');document.querySelector('dialog').close('cancel')}});
    const activePanel=panel,key=run.id;
    reviewing=true;
    // Engineering results are already in the dialog before review is requested.
@@ -1227,23 +1339,39 @@ async function planPatterns(){
    async function runReview(){if(!reviewing||!alive()||!run.response.candidates.length)return;
     const images=run.response.candidates.map(c=>({id:c.candidateId,image:intentImage(c.result,face,colors,logo)}));
     try{
-     let next=await call('intent-run-review',{pid:project,id:key,image:sourceImage,images});
-     while(reviewing&&alive()&&['reviewQueued','reviewing'].includes(next.status)){await pause();next=await call('intent-run?pid='+encodeURIComponent(project)+'&id='+key)}
-     if(reviewing&&alive())activePanel.update(next);
-    }catch(e){if(reviewing&&alive())activePanel.update({...run,status:'reviewFailed',error:'視覚評価を取得できませんでした。図案は採用できます。'+e.message})}
+     const watching=()=>reviewing&&alive()&&panel===activePanel;
+     let next;
+     try{next=await call('intent-run-review',{pid:project,id:key,image:sourceImage,images})}
+     catch(err){
+      if(!temporary(err))throw err;
+      activePanel.connectionLost();next=await poll(lookup(key),watching,()=>activePanel.connectionLost());
+      if(!next)return;
+     }
+     while(watching()&&['reviewQueued','reviewing'].includes(next.status)){
+      activePanel.update(next);
+      next=await poll(lookup(key),watching,()=>activePanel.connectionLost());if(!next)return;
+     }
+     if(watching())activePanel.update(next);
+    }catch(e){if(reviewing&&alive()&&panel===activePanel)activePanel.update({...run,status:'reviewFailed',error:'視覚評価を取得できませんでした。図案は採用できます。'+e.message})}
    }
    runReview();
    const accepted=await answer,chosen=panel.selected();reviewing=false;panel.close();panel=null;
-   await call('intent-run-stop',{pid:project,id:key});
    if(!accepted||!chosen||!alive())break;
    if(chosen.variation){direction=chosen.variation;continue}
-   remember();p={...p,intentDesignV3:{runId:key,candidateId:chosen.candidateId,basisHash:run.provenance.basisHash},intentKeepOfficial:false,aiNarrative:chosen.visual?.reason||chosen.rationale,designConcept:conceptFor(owner,chosen)};
-   delete p.moduleEdits;delete p.intentDraft;delete p.intentDesignV2;delete p.forkedIntentResult;r=chosen.result;
-   need3=true;protectedLayer=null;fields();paint();metrics();
-   status('選択した図案を適用しました。2D・3Dと意匠概念書を確認し、版を保存してください。「戻す」で採用前に戻せます。');break;
+   const latest=await call('intent-history-select',{pid:project,id:key,candidateId:chosen.candidateId,n:revision,resultId:base.resultId,spec:owner,replaceSourceModules:!!owner.moduleEdits});
+   if(alive())adoptPattern(run,latest);
+   break;
   }
  }catch(e){status('AIパターン提案：'+e.message+' 現在案は保持されています。')}
- finally{reviewing=false;panel?.close();if(run)await call('intent-run-stop',{pid:project,id:run.id}).catch(()=>{});cancelButton.remove();progress.hidden=true;intentBusy=false;triggers.forEach(b=>b.disabled=false)}
+ finally{
+  reviewing=false;panel?.close();
+  if(cancelled&&run){
+   try{await call('intent-run-stop',{pid:project,id:run.id})}
+   catch(err){status('中止を確認できません。提案履歴を確認してください。'+err.message)}
+  }
+  cancelButton.remove();progress.classList.remove('pattern-working');progress.hidden=true;
+  intentBusy=false;triggers.forEach((b,i)=>b.disabled=disabledBefore[i]);applyWorkspacePermissions();
+ }
 }
 
 $('conceptAI').after(button('意匠概念書をAIで推敲',async()=>{
@@ -1254,25 +1382,67 @@ $('conceptAI').after(button('意匠概念書をAIで推敲',async()=>{
  if(await modal('意匠概念書の推敲案',conceptText(book),'案件に反映')){remember();p.designConcept=book;status('推敲案を反映しました。版を保存してください。')}
 }));
 
-$('intentApply').after(button('前回の候補を開く',async()=>{
+const historyButton=button('提案履歴',async()=>{
+ if(historyButton.disabled)return;
+ historyButton.disabled=true;
+ try{await openPatternHistory()}finally{historyButton.disabled=false}
+});historyButton.id='patternHistory';$('intentApply').after(historyButton);
+async function openPatternHistory(){
  if(intentBusy)throw Error('現在の検討を完了するか中止してください');
- if(!p.intentPlanVersion)throw Error('意図計画を有効にして版を保存してください');
- if(!pid||!opened||dirty)throw Error('現在の条件を版として保存してください');
- const owner=p,project=pid,revision=opened,stamp=serial,face=p.faces[faceIndex].id;
- const current=()=>p===owner&&pid===project&&opened===revision&&serial===stamp&&p.faces[faceIndex].id===face;
- const run=await call('intent-run-latest?pid='+encodeURIComponent(project)+'&n='+revision+'&faceId='+encodeURIComponent(face));
- if(!current())return;
- const panel=patternDialog({run,base:run.base,spec:owner,face,colors:projectColors(owner),logo:asset=>elevationLogo(asset)?.artwork,
-  confirm:$('confirm'),isCurrent:current,allowVariations:false,
-  reference:mode=>call('intent-reference',{pid:project,n:run.response.revision,mode})});
- let accepted,chosen;
- try{accepted=await intentModal('保存済みの候補（外部再送なし）',panel.element,'この案を採用');chosen=panel.selected()}finally{panel.close()}
- if(!accepted||!chosen||!current())return;
- remember();p={...p,intentDesignV3:{runId:run.id,candidateId:chosen.candidateId,basisHash:run.provenance.basisHash},intentKeepOfficial:false,
-  aiNarrative:chosen.visual?.reason||chosen.rationale,designConcept:conceptFor(owner,chosen)};
- delete p.moduleEdits;delete p.intentDraft;delete p.intentDesignV2;delete p.forkedIntentResult;r=chosen.result;
- need3=true;protectedLayer=null;fields();paint();metrics();status('保存済み候補を採用しました。3Dで確認し、版を保存してください。');
-}));
+ if(!pid||!opened)throw Error('保存版を開いてください');
+ const owner=p,project=pid,face=p.faces[faceIndex].id,revision=opened,stamp=serial;
+ const current=()=>owner===p&&pid===project&&opened===revision&&serial===stamp&&p.faces[faceIndex].id===face;
+ const params=new URLSearchParams({pid:project,faceId:face});
+ let before=null,allFaces=false;
+ while(current()){
+  if(allFaces)params.delete('faceId');else params.set('faceId',face);
+  if(before)params.set('before',before);else params.delete('before');
+  const listing=await call('intent-history?'+params);if(!current())return;
+  const list=node('div');let choice=null;
+  const choose=(label,value)=>{const b=node('button',label);b.type='button';b.onclick=()=>{choice=value;document.querySelector('dialog').close()};return b};
+  list.append(node('p',(allFaces?'全立面':face+'立面')+'の提案履歴。開くだけで追加のAI料金は発生しません。'),
+   choose(allFaces?'現在の立面に絞る':'この建物の全立面を表示','scope'));
+  for(const row of listing.items){
+   const entry=node('p'),date=row.created?' ／ '+row.created+' UTC':'';
+   entry.append(choose('基準 r'+row.revision+' ／ '+row.count+'案 ／ '+row.face+date+' ／ '+(row.intent||'提案を開く'),row.id));list.append(entry);
+  }
+  if(!listing.items.length)list.append(node('p','この立面の保存済み候補はありません。'));
+  if(listing.next)list.append(choose('以前の提案を表示','older'));
+  if(before)list.append(choose('最新の提案へ','latest'));
+  await intentModal('提案履歴',list,'閉じる');if(!choice||!current())return;
+  if(choice==='scope'){allFaces=!allFaces;before=null;continue}
+  if(choice==='older'||choice==='latest'){before=choice==='older'?listing.next:null;continue}
+  const run=await call('intent-history-detail?'+new URLSearchParams({pid:project,id:choice}));if(!current())return;
+  const source=run.spec,sourceFace=run.provenance.faceId,editable=mayEditDesign();
+  const canAdopt=editable&&sourceFace===face&&!!p.intentPlanVersion&&!!run.response.candidates.length;
+  let removed=false,back=false;
+  await Promise.all(run.base.labels.filter(v=>v.asset).map(v=>elevationLogo(v.asset)?.ready));
+  if(!current())return;
+  const panel=patternDialog({run,base:run.base,spec:source,face:sourceFace,colors:projectColors(source),logo:asset=>elevationLogo(asset)?.artwork,
+   confirm:$('confirm'),isCurrent:current,allowVariations:false,canAdopt,
+   reference:editable?mode=>call('intent-reference',{pid:project,n:run.revision,mode}):null,
+   removeCandidate:editable?async candidate=>{
+    if(!window.confirm(owner.name+' ／ '+sourceFace+'立面 ／ 基準 r'+run.revision+' ／ '+candidate.title+' を共有の提案履歴から削除しますか？ 保存済みの設計版は保持されます。'))return;
+    await call('intent-history-remove',{pid:project,id:choice,candidateId:candidate.candidateId});
+    if(current()&&panel.element.isConnected){removed=true;document.querySelector('dialog').close()}
+   }:null});
+  const backButton=node('button','履歴一覧に戻る');backButton.type='button';
+  backButton.onclick=()=>{back=true;document.querySelector('dialog').close()};panel.element.prepend(backButton);
+  let accepted,chosen;
+  try{accepted=await intentModal('保存済みの候補',panel.element,canAdopt?'この案を採用':'閉じる');chosen=panel.selected()}finally{panel.close()}
+  if(removed){before=null;continue}
+  if(back)continue
+  if(!accepted||!canAdopt||!chosen||!current())return;
+  let replaceSourceModules=false;
+  if(p.moduleEdits&&source.moduleEdits&&r.resultId===run.base.resultId){
+   replaceSourceModules=window.confirm('基準版の手動モジュール調整を候補の配色に置き換えますか？');
+   if(!replaceSourceModules)return;
+  }
+  const verified=await call('intent-history-select',{pid:project,id:choice,candidateId:chosen.candidateId,n:revision,resultId:r.resultId,spec:p,replaceSourceModules});
+  if(current())adoptPattern(run,verified);
+  return;
+ }
+}
 
 const modulePanel=node('section');modulePanel.id='modulePanel';modulePanel.hidden=true;modulePanel.className='module-panel';$('inspect').after(modulePanel);
 $('brush').add(new Option('モジュールを調整','module'),1);
@@ -1285,7 +1455,7 @@ rhythmLimit.onchange=()=>{const n=Number(rhythmLimit.value);if(!Number.isInteger
 
 function resetHeightInputs(){const f=p.faces[faceIndex];$('floors').value=(f.floors||p.floors).join(',');$('parapet').value=f.parapet||0;if($('heightPending'))$('heightPending').hidden=true;syncIntentPanel()}
 const heightNotice=node('p','階高は未適用です。構件の高さ基準を確認してください。');heightNotice.id='heightPending';heightNotice.className='height-pending';heightNotice.hidden=true;
-const heightButton=button('階高変更を確認',async()=>{
+async function changeDimensions(wholeBuilding=false){
  const owner=p,stamp=serial,project=pid,revision=opened,currentFace=p.faces[faceIndex].id;
  let panel,applied=false;
  try{
@@ -1293,19 +1463,30 @@ const heightButton=button('階高変更を確認',async()=>{
   const floors=$('floors').value.split(/[,、，]/).map(v=>v.trim()?Number(v):NaN),parapet=$('parapet').value.trim()?Number($('parapet').value):NaN;
   if(floors.some(v=>!Number.isFinite(v)||v<=0)||!Number.isFinite(parapet)||parapet<0)throw Error('階高は正の数、パラペットは0以上で指定してください');
   const context={pid:project,n:revision,resultId:r.resultId};
+  if(wholeBuilding){
+   const menu=node('div'),label=node('label','矩形の基準版 '),choice=node('select');
+   for(const rev of record.revisions)choice.add(new Option('r'+rev.n,rev.n));
+   choice.value=String(opened);label.append(choice);menu.append(label,node('p','通常は最新版を使用します。壁が離れている場合は、同じ基準点・方位で閉合していた版を選択してください。構件は現在の保存版を使用します。'));
+   if(!await modal('建物の基準角・柱軸を確認',menu,'寸法入力へ'))return;
+   context.rectangleReference=Number(choice.value);
+  }
   const catalog=await call('height-source',context);const current=()=>p===owner&&serial===stamp&&pid===project&&opened===revision;
   if(!current())return;
   await Promise.all(catalog.base.labels.filter(m=>m.asset).map(m=>elevationLogo(m.asset)?.ready));
   if(!current())return;
   panel=heightDialog({catalog,spec:owner,face:currentFace,floors,parapet,call,context,confirm:$('confirm'),isCurrent:current,colors:projectColors,logo:asset=>elevationLogo(asset)?.artwork});
-  const accepted=await modal('階高変更の確認',panel.element,'寸法変更を適用'),out=panel.value();
+  const accepted=await modal(wholeBuilding?'矩形建物の寸法を変更':'階高変更の確認',panel.element,'寸法変更を適用'),out=panel.value();
   if(!accepted||!out?.canApply||!current())return;
   // Verify the head again after a long-lived preview; never apply a stale source.
   await call('height-source',context);if(!current())return;
-  remember();p=out.spec;r=out.result;need3=true;protectedLayer=plate=null;clearRange();fields();paint();metrics();if(active==='scene')view3();applied=true;
+  remember();p=out.spec;r=out.result;need3=true;protectedLayer=plate=null;clearRange();fields();paint();metrics();if(wholeBuilding)fitRevision=r.resultId;
+  applied=true;if(active==='scene')view3();
+  if(wholeBuilding&&active==='photo'&&background)await compose();
   status('寸法変更後の基準案を適用しました。構件と3Dを確認して版を保存してください。AI案は保存後に再提案できます。実景画像・位置・Maskは再確認が必要です。');
  }finally{panel?.close();if(!applied&&p===owner){resetHeightInputs();paint()}}
-});heightButton.id='heightChange';
+}
+const heightButton=button('階高変更を確認',()=>changeDimensions());heightButton.id='heightChange';
+const rectButton=button('矩形建物の寸法を変更',()=>changeDimensions(true));rectButton.id='rectChange';
 const heightCancel=button('寸法入力を取消',()=>{resetHeightInputs();status('寸法入力を取り消しました。元の設計を保持しています。')});heightCancel.id='heightCancel';
-$('parapet').parentElement.after(heightButton,heightCancel,heightNotice);
+$('parapet').parentElement.after(rectButton,heightButton,heightCancel,heightNotice);
 for(const id of ['floors','parapet'])$(id).oninput=$(id).onchange=()=>{heightNotice.hidden=!heightInputsDiffer();syncIntentPanel();if(!heightNotice.hidden)status('寸法入力は未適用です。「階高変更を確認」で構件位置と新基準案を確認してください。')};

@@ -33,6 +33,7 @@ function init(){
 }
 function clear(group){if(!group)return;scene.remove(group);group.traverse(m=>{m.geometry?.dispose();if(m.material){for(const v of [].concat(m.material)){v.map?.dispose();v.dispose()}}})}
 function frame(group){const box=new T.Box3().setFromObject(group);if(box.isEmpty())return;const center=box.getCenter(new T.Vector3()),s=box.getSize(new T.Vector3()).length();orbit.target.copy(center);camera.position.copy(center).add(new T.Vector3(.74,.45,1).multiplyScalar(Math.max(5,s*.95)));camera.far=Math.max(3000,s*14);camera.updateProjectionMatrix();orbit.update()}
+export function frameBuilding(){if(skin){frame(skin);render()}}
 export function render(){if(!renderer||!target.clientWidth||!target.clientHeight)return;const w=target.clientWidth,h=target.clientHeight;renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();renderer.render(scene,camera)}
 function label(text,kind,f,h,poly){
  const lo=poly[0],hi=poly[2];const w=Math.abs(hi[0]-lo[0])/1000,hh=Math.abs(hi[1]-lo[1])/1000;
@@ -229,4 +230,27 @@ export function previewPattern3D(p,r,assetArtwork){
  const canvas=document.createElement('canvas');canvas.width=1000;canvas.height=440;canvas.getContext('2d').drawImage(local.domElement,0,0);
  group.traverse(m=>{m.geometry?.dispose();for(const mat of [].concat(m.material||[])){mat.map?.dispose();mat.dispose()}});
  return canvas;
+}
+
+// Independent instance for a workspace scene; never touches the single-building viewport state.
+export async function buildingInstance(p,r,renderer,assetURL,environment=null){
+ if(p.model?.key&&!p.model.transform)throw Error('取り込みモデルは単棟3Dで2点の実寸合わせを行い、版を保存してください');
+ const group=new T.Group(),faces=new Map(p.faces.map(f=>[f.id,f])),hs=new Map(r.faces.map(f=>[f.face,f.height]));
+ const anisotropy=renderer.capabilities.getMaxAnisotropy();
+ addFacadePanels(group,p,r,projectColors(p),Math.min(3072,renderer.capabilities.maxTextureSize),anisotropy,point,false,environment);
+ addAppearance(group,r.appearance,faces,hs,point,environment,anisotropy,false);
+ await Promise.all(r.labels.map(async mark=>{
+  const mesh=label(mark.text,mark.kind,faces.get(mark.face),hs.get(mark.face),mark.poly);group.add(mesh);
+  if(mark.asset){const im=await new T.ImageLoader().loadAsync(assetURL(mark.asset)),tex=mesh.material.map,ctx=tex.image.getContext('2d');ctx.clearRect(0,0,tex.image.width,tex.image.height);drawFacadeLogo(ctx,0,0,tex.image.width,tex.image.height,mark.text,im);tex.needsUpdate=true}
+ }));
+ if(p.model?.key){
+  const key=p.model.key,url=key==='sample'?'building01_facade_clean.glb':assetURL(key);
+  const response=await fetch(url);if(!response.ok)throw Error('元モデルを読み込めません');const bytes=await response.arrayBuffer();
+  const manager=new T.LoadingManager();manager.setURLModifier(u=>/^(data:|blob:)/.test(u)?u:'data:application/octet-stream;base64,');
+  const object=/\.fbx$/i.test(p.model.name||'')?new FBXLoader(manager).parse(bytes,''):(await new GLTFLoader(manager).parseAsync(bytes,'')).scene;
+  const prep=normalizeStaticModel(object),root=new T.Group();root.add(prep.group);
+  if(p.model.transform){root.position.fromArray(p.model.transform.position);root.rotation.y=p.model.transform.angle;root.scale.setScalar(p.model.transform.scale)}
+  group.add(root);
+ }
+ return group;
 }
